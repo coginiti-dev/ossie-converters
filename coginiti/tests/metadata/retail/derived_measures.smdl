@@ -1,0 +1,349 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+entity "derived_measures" {
+    query = <<-EOF
+        SELECT 1 AS id, '2026-01-01' AS order_date, 'West' AS region, 'completed' AS status, 100.0 AS amount, 60.0 AS cost_val
+        UNION ALL SELECT 2, '2026-01-02', 'East', 'completed', 200.0, 120.0
+        UNION ALL SELECT 3, '2026-01-03', 'West', 'pending', 150.0, 90.0
+        UNION ALL SELECT 4, '2026-01-04', 'East', 'completed', 50.0, 40.0
+        UNION ALL SELECT 5, '2026-01-05', 'West', 'cancelled', 300.0, 180.0
+        UNION ALL SELECT 6, '2026-01-06', 'East', 'completed', 120.0, 80.0
+    EOF
+
+    dimension "id" {
+        type = "number"
+        expr = "id"
+    }
+
+    dimension "region" {
+        type = "text"
+        expr = "region"
+    }
+
+    dimension "status" {
+        type = "text"
+        expr = "status"
+    }
+
+    # ── Simple measures ──────────────────────────────────
+
+    measure "revenue" {
+        label = "Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+    }
+
+    measure "cost" {
+        label = "Cost"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "cost_val"
+    }
+
+    measure "order_count" {
+        label = "Order Count"
+        type = "number"
+        aggregation_type = "count"
+        expr = "id"
+    }
+
+    # ── Filtered measures ────────────────────────────────
+
+    measure "completed_revenue" {
+        label = "Completed Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "status = 'completed'"
+    }
+
+    # ── Derived measures (same-entity) ───────────────────
+
+    measure "profit" {
+        label = "Profit"
+        type = "number"
+        expr = "revenue - cost"
+    }
+
+    measure "margin" {
+        label = "Profit Margin"
+        type = "number"
+        expr = "profit / NULLIF(revenue, 0)"
+    }
+
+    measure "completion_rate" {
+        label = "Completion Rate"
+        type = "number"
+        expr = "completed_revenue / NULLIF(revenue, 0)"
+    }
+
+    measure "margin_pct" {
+        label = "Margin %"
+        type = "number"
+        expr = "ROUND(profit / NULLIF(revenue, 0) * 100, 2)"
+    }
+
+    # NOTE: "Explicit aggregation in expr" over physical columns
+    # (e.g. SUM(amount - cost_val) / NULLIF(COUNT(*), 0)) is described
+    # in the design's Example 5 but is not currently
+    # supported — physical columns are not in scope inside a derived
+    # measure expr. See derived_measures.slt "Group A" header for
+    # details.
+
+    # ── Non-SUM base measures consumed by derived ─────────────────
+
+    measure "unique_region_count" {
+        label = "Unique Region Count"
+        type = "number"
+        aggregation_type = "count_distinct"
+        expr = "region"
+    }
+
+    measure "min_amount" {
+        label = "Min Amount"
+        type = "number"
+        aggregation_type = "min"
+        expr = "amount"
+    }
+
+    measure "max_amount" {
+        label = "Max Amount"
+        type = "number"
+        aggregation_type = "max"
+        expr = "amount"
+    }
+
+    measure "revenue_per_region" {
+        label = "Revenue per Region"
+        type = "number"
+        expr = "revenue / NULLIF(unique_region_count, 0)"
+    }
+
+    measure "amount_range" {
+        label = "Amount Range"
+        type = "number"
+        expr = "max_amount - min_amount"
+    }
+
+    # ── Depth-3 chain and diamond ─────────────────────────────────
+
+    # super_margin -> margin_pct -> margin -> (profit, revenue) -> (revenue, cost)
+    measure "super_margin" {
+        label = "Super Margin"
+        type = "number"
+        expr = "margin_pct / NULLIF(100, 0)"
+    }
+
+    # Diamond: references two derived measures (profit, margin_pct)
+    # both of which transitively depend on revenue.
+    measure "diamond_sum" {
+        label = "Diamond Sum"
+        type = "number"
+        expr = "profit + margin_pct"
+    }
+
+    # ── Parenthesised / operator-precedence ───────────────────────
+
+    measure "complex_ratio" {
+        label = "Complex Ratio"
+        type = "number"
+        expr = "(revenue - cost) / NULLIF((revenue + cost), 0)"
+    }
+
+    # ── Integer-division trap ─────────────────────────────────────
+
+    measure "int_ratio" {
+        label = "Integer Ratio"
+        type = "number"
+        expr = "order_count / NULLIF(unique_region_count, 0)"
+    }
+
+    measure "float_ratio" {
+        label = "Float Ratio"
+        type = "number"
+        expr = "CAST(order_count AS DOUBLE) / NULLIF(unique_region_count, 0)"
+    }
+
+    # ── COALESCE pass-through ─────────────────────────────────────
+
+    measure "safe_profit" {
+        label = "Safe Profit"
+        type = "number"
+        expr = "COALESCE(profit, 0)"
+    }
+
+}
+
+# ── Data-type coverage fixture ───────────────────────────────────
+# Exercises every measure data type declared in SMDL
+# (src/metadata/types.rs::DataType): Integer, Float, Number,
+# Decimal, Text, Date, Datetime, Boolean. Ticket AC does not call
+# out non-numeric derived explicitly, but real-world KPIs produce
+# categorical labels (text), flags (bool), and date arithmetic
+# regularly. This fixture pins current behaviour.
+entity "derived_types" {
+    query = <<-EOF
+        SELECT 1 AS id, DATE '2026-01-01' AS order_date, TIMESTAMP '2026-01-01 09:00:00' AS created_at, 100.0 AS amount, 60.0 AS cost_val, TRUE AS is_priority
+        UNION ALL SELECT 2, DATE '2026-01-02', TIMESTAMP '2026-01-02 14:30:00', 200.0, 120.0, FALSE
+        UNION ALL SELECT 3, DATE '2026-01-05', TIMESTAMP '2026-01-05 08:00:00', 50.0, 40.0, TRUE
+    EOF
+
+    dimension "id" {
+        type = "number"
+        expr = "id"
+    }
+
+    dimension "order_date" {
+        type = "date"
+        expr = "order_date"
+    }
+
+    dimension "created_at" {
+        type = "datetime"
+        expr = "created_at"
+    }
+
+    # ── Simple base measures (one per aggregatable type) ──────────
+
+    measure "revenue" {
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+    }
+
+    measure "cost" {
+        type = "number"
+        aggregation_type = "sum"
+        expr = "cost_val"
+    }
+
+    measure "row_count_int" {
+        type = "integer"
+        aggregation_type = "count"
+        expr = "id"
+    }
+
+    measure "revenue_decimal" {
+        type = "decimal"
+        aggregation_type = "sum"
+        expr = "amount"
+    }
+
+    measure "revenue_float" {
+        type = "float"
+        aggregation_type = "sum"
+        expr = "amount"
+    }
+
+    measure "min_order_date" {
+        type = "date"
+        aggregation_type = "min"
+        expr = "order_date"
+    }
+
+    measure "max_order_date" {
+        type = "date"
+        aggregation_type = "max"
+        expr = "order_date"
+    }
+
+    measure "min_created_at" {
+        type = "datetime"
+        aggregation_type = "min"
+        expr = "created_at"
+    }
+
+    measure "max_created_at" {
+        type = "datetime"
+        aggregation_type = "max"
+        expr = "created_at"
+    }
+
+    # ── Derived measures of various output types ──────────────────
+
+    # Boolean derived: comparison of two numeric measures.
+    measure "is_profitable" {
+        type = "bool"
+        expr = "revenue > cost"
+    }
+
+    # Text derived: CASE WHEN produces a string label.
+    measure "status_label" {
+        type = "text"
+        expr = "CASE WHEN revenue > cost THEN 'profitable' ELSE 'loss' END"
+    }
+
+    # Integer derived (count-based arithmetic).
+    measure "orders_plus_one" {
+        type = "integer"
+        expr = "row_count_int + 1"
+    }
+
+    # Float derived (same shape as Number; explicit float typing).
+    measure "revenue_float_doubled" {
+        type = "float"
+        expr = "revenue_float * 2"
+    }
+
+    # Decimal derived (preserves precision).
+    measure "profit_decimal" {
+        type = "decimal"
+        expr = "revenue_decimal - cost"
+    }
+
+    # Date derived: identity pass-through of an aggregated date.
+    measure "last_order_date" {
+        type = "date"
+        expr = "max_order_date"
+    }
+
+    # Datetime derived: identity pass-through of an aggregated datetime.
+    measure "latest_txn" {
+        type = "datetime"
+        expr = "max_created_at"
+    }
+
+    # Date-arithmetic derived: difference of two date measures.
+    # DataFusion returns this as an integer (number of days).
+    measure "order_date_span_days" {
+        type = "number"
+        expr = "CAST(max_order_date AS DATE) - CAST(min_order_date AS DATE)"
+    }
+
+}
+
+# ── Self-reference fixture ─────────────
+# A measure named identically to a physical column. The rule is:
+# the measure currently being defined is excluded from the logical
+# namespace lookup, so `expr = "amount"` resolves to the physical
+# column, yielding `SUM(amount)`.
+entity "derived_self_ref" {
+    query = <<-EOF
+        SELECT 100.0 AS amount
+        UNION ALL SELECT 200.0
+        UNION ALL SELECT 50.0
+    EOF
+
+    measure "amount" {
+        label = "Amount"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+    }
+}

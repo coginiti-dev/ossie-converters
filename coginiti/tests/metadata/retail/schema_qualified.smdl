@@ -1,0 +1,60 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Entity schema_name coverage: the supplier catalog is procurement data —
+# sourced from a different system than sales, so its physical table lives in
+# the procurement test schema every engine provisions alongside its primary
+# (see dataset::retail_layout in tests/harness/dataset.rs). The schema name is
+# per-run on shared-cluster engines, so the test metadata loader substitutes
+# ${PROCUREMENT_SCHEMA} with the engine's actual procurement schema name after
+# parsing (tests/metadata_loader.rs).
+#
+# NOTE: because of the placeholder, the retail layer is only loadable through
+# the engine harnesses' metadata loader; loading it elsewhere leaves a literal
+# `${PROCUREMENT_SCHEMA}` schema on this entity.
+entity "supplier_catalog" {
+  schema_name = "${PROCUREMENT_SCHEMA}"
+  table_name  = "supplier_catalog"
+  primary_key = ["product_key"]
+  label       = "Supplier Catalog"
+  description = "Procurement-side catalog of suppliers and wholesale costs per product"
+
+  dimension "product_key" {
+    label = "Product Key"
+    type  = "text"
+    expr  = "offering_item_key"
+  }
+
+  dimension "supplier_name" {
+    label = "Supplier Name"
+    type  = "text"
+    expr  = "supplier_name"
+  }
+
+  measure "cataloged_products" {
+    label            = "Cataloged Products"
+    type             = "integer"
+    aggregation_type = "count"
+    expr             = "offering_item_key"
+  }
+
+  relationship "sales" {
+    label = "Sales"
+    type  = "one_to_many"
+    expr  = "supplier_catalog.product_key = sales_detail.product_key"
+  }
+}

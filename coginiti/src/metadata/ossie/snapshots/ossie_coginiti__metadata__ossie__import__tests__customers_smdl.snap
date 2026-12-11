@@ -1,0 +1,26 @@
+---
+source: src/metadata/ossie/import.rs
+expression: "success.files[1].content"
+---
+entity "customers" {
+  schema_name = "public"
+  table_name = "customers"
+  primary_key = [
+    "id"
+  ]
+
+  dimension "id" {
+    type = "integer"
+    expr = "id"
+  }
+
+  dimension "email_normalized" {
+    label = "Email"
+    type = "text"
+    description = "Normalized email"
+    synonyms = [
+      "mail"
+    ]
+    expr = "LOWER(email)::VARCHAR"
+  }
+}

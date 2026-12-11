@@ -1,0 +1,144 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Dedicated metadata-only fixtures for fanout error and composite-key tests.
+// They reuse the standard retail physical tables, so no backend-specific table
+// setup is required.
+
+entity "fanout_header_without_pk" {
+  table_name = "fact_sales_header"
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  measure "header_key_sum" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "sales_header_key"
+  }
+
+  measure "double_header_key_sum" {
+    type = "integer"
+    expr = "header_key_sum * 2"
+  }
+
+  relationship "details" {
+    type = "one_to_many"
+    expr = "fanout_header_without_pk.sales_header_key = sales_detail.sales_header_key"
+  }
+}
+
+entity "fanout_composite_header" {
+  table_name = "fact_sales_header"
+  // persona_key alone is not unique (CUST001 owns headers 1 and 4), so this
+  // test detects implementations that accidentally use only the first key.
+  primary_key = ["persona_key", "sales_header_key"]
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  dimension "persona_key" {
+    type = "text"
+    expr = "persona_key"
+  }
+
+  measure "header_key_sum" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "sales_header_key"
+  }
+
+  relationship "details" {
+    type = "one_to_many"
+    expr = "fanout_composite_header.sales_header_key = sales_detail.sales_header_key"
+  }
+}
+
+entity "fanout_multihop_header" {
+  table_name = "fact_sales_header"
+  primary_key = ["sales_header_key"]
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  dimension "persona_key" {
+    type = "text"
+    expr = "persona_key"
+  }
+
+  measure "header_key_sum" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "sales_header_key"
+  }
+
+  measure "header_count" {
+    type = "integer"
+    aggregation_type = "count"
+    expr = "sales_header_key"
+  }
+
+  measure "header_minus_returns" {
+    type = "integer"
+    expr = "header_key_sum - COALESCE(returns_detail.return_quantity, 0)"
+  }
+
+  relationship "details" {
+    type = "one_to_many"
+    expr = "fanout_multihop_header.sales_header_key = sales_detail.sales_header_key"
+  }
+}
+
+entity "fanout_detail_composite" {
+  table_name = "fact_sales_detail"
+  // Composite key where NEITHER column is unique on its own: sales_header_key
+  // repeats (2 line items per header) and product_key repeats (a product appears
+  // under several headers), but the (sales_header_key, product_key) pair is unique
+  // for all 10 rows. Unlike fanout_composite_header (whose sales_header_key is
+  // already unique), this detects implementations that dedup on only ONE column of
+  // a composite key — both single-column shortcuts give a wrong, different answer.
+  primary_key = ["sales_header_key", "product_key"]
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  measure "detail_key_sum" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "sales_detail_key"
+  }
+
+  // Self-join on the shared physical table fans every row out x2 (each header has
+  // two line items), forcing dedup on the declared composite key.
+  relationship "siblings" {
+    type = "one_to_many"
+    expr = "fanout_detail_composite.sales_header_key = sales_detail.sales_header_key"
+  }
+}

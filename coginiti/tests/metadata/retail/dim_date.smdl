@@ -1,0 +1,91 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Date dimension entity
+// Tests columns named with SQL reserved words (year, quarter, month, week, day)
+
+entity "dim_date" {
+  table_name = "dim_date"
+  label = "Date Dimension"
+  description = "Date dimension with columns that are SQL reserved words"
+
+  dimension "date_key" {
+    label = "Date Key"
+    type = "text"
+    expr = "date_key"
+  }
+
+  dimension "year" {
+    label = "Year"
+    type = "integer"
+    expr = "year"
+  }
+
+  dimension "quarter" {
+    label = "Quarter"
+    type = "text"
+    expr = "quarter"
+  }
+
+  dimension "month" {
+    label = "Month"
+    type = "text"
+    expr = "month"
+  }
+
+  dimension "week" {
+    label = "Week"
+    type = "integer"
+    expr = "week"
+  }
+
+  dimension "day" {
+    label = "Day"
+    type = "integer"
+    expr = "day"
+  }
+
+  dimension "month_number" {
+    label = "Month Number"
+    type = "integer"
+    expr = "month_number"
+  }
+
+  dimension "month_name" {
+    label = "Month Name"
+    type = "text"
+    expr = "month_name"
+  }
+
+  dimension "day_number" {
+    label = "Day Number"
+    type = "integer"
+    expr = "day_number"
+  }
+
+  dimension "day_name" {
+    label = "Day Name"
+    type = "text"
+    expr = "day_name"
+  }
+
+  dimension "is_weekend" {
+    label = "Is Weekend"
+    type = "bool"
+    expr = "is_weekend"
+  }
+}

@@ -1,0 +1,155 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+entity "sales_detail" {
+  table_name = "fact_sales_detail"
+  primary_key = ["sales_detail_key"]
+  label = "Sales Detail"
+  description = "Sales transaction line items"
+
+  dimension "sales_detail_key" {
+    label = "Sales Detail Key"
+    type = "number"
+    description = "Primary key for sales detail"
+    expr = "sales_detail_key"
+  }
+
+  dimension "sales_header_key" {
+    label = "Sales Header Key"
+    type = "number"
+    description = "Foreign key to sales header"
+    expr = "sales_header_key"
+  }
+
+  dimension "product_key" {
+    label = "Product Key"
+    type = "number"
+    description = "Foreign key to product"
+    expr = "product_key"
+  }
+
+  measure "unit_quantity" {
+    label = "Unit Quantity"
+    type = "integer"
+    aggregation_type = "sum"
+    description = "Total quantity of units sold"
+    expr = "unit_quantity"
+  }
+
+  measure "detail_count" {
+    label = "Detail Count"
+    type = "integer"
+    aggregation_type = "count"
+    expr = "sales_detail_key"
+  }
+
+  measure "unit_quantity_avg" {
+    label = "Unit Quantity Average"
+    type = "number"
+    aggregation_type = "avg"
+    expr = "unit_quantity"
+  }
+
+  measure "unit_quantity_min" {
+    label = "Unit Quantity Min"
+    type = "integer"
+    aggregation_type = "min"
+    expr = "unit_quantity"
+  }
+
+  measure "unit_quantity_max" {
+    label = "Unit Quantity Max"
+    type = "integer"
+    aggregation_type = "max"
+    expr = "unit_quantity"
+  }
+
+  measure "distinct_header_count" {
+    label = "Distinct Header Count"
+    type = "integer"
+    aggregation_type = "count_distinct"
+    expr = "sales_header_key"
+  }
+
+  measure "unit_price_amount" {
+    label = "Unit Price Amount"
+    type = "number"
+    aggregation_type = "sum"
+    description = "Total price amount for units"
+    expr = "unit_price_amount"
+  }
+
+  # Filtered measure used by Group H in tests/sql/measure_fanout.slt to exercise
+  # the "two joined entities, each with its own filtered measure" scenario.
+  measure "high_qty_quantity" {
+    label = "High-Quantity Quantity"
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "unit_quantity"
+    filter = "unit_quantity > 1"
+  }
+
+  measure "high_quantity_per_header_sum" {
+    label = "High Quantity Per Header Sum"
+    type = "number"
+    expr = "CAST(high_qty_quantity AS DOUBLE) / sales_header.header_key_sum"
+  }
+
+  measure "net_item_quantity" {
+    label = "Net Item Quantity"
+    type = "integer"
+    expr = "unit_quantity - COALESCE(returns_detail.return_quantity, 0)"
+  }
+
+  # Level-1 hidden dim used by the chained-dim filter scenarios (25, 25a) in
+  # tests/sql/measure_filter.slt. Predicate is row-level over physical columns.
+  dimension "is_widget_a_or_b" {
+    type   = "bool"
+    expr   = "product_key = 'PROD001' OR product_key = 'PROD002'"
+    hidden = true
+  }
+
+  # Level-2 hidden dim referencing the level-1 dim by name (chained reference).
+  # Exercises recursive dim-to-dim resolution when used in a measure filter.
+  dimension "is_big_widget_a_or_b" {
+    type   = "bool"
+    expr   = "is_widget_a_or_b AND unit_quantity > 1"
+    hidden = true
+  }
+
+  # Filtered measure whose filter references the level-2 chained dim. Expected
+  # value over the fixture (rows 1, 3, 8): SUM(unit_quantity) = 2 + 3 + 4 = 9.
+  measure "chained_big_widget_a_or_b_quantity" {
+    label            = "Chained Big Widget A-or-B Quantity"
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "unit_quantity"
+    filter           = "is_big_widget_a_or_b"
+  }
+
+  relationship "header" {
+    label = "Sales Header"
+    type = "many_to_one"
+    expr = "sales_detail.sales_header_key = sales_header.sales_header_key"
+  }
+
+  relationship "product" {
+    label = "Product"
+    type = "many_to_one"
+    expr = "sales_detail.product_key = dim_product.product_key"
+  }
+}

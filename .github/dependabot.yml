@@ -75,6 +75,21 @@ updates:
         patterns:
           - "*"
 
+  # Rust converters
+  - package-ecosystem: "cargo"
+    directories:
+      - "/coginiti"
+    schedule:
+      interval: "weekly"
+    groups:
+      cargo-dependencies:
+        patterns:
+          - "*"
+    ignore:
+      # The converter parses expressions as the Coginiti semantic layer does,
+      # so sqlparser moves only with the version that product uses.
+      - dependency-name: "sqlparser"
+
   # Maven / Java converters
   - package-ecosystem: "maven"
     directories:

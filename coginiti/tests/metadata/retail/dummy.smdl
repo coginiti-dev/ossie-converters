@@ -1,0 +1,78 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+entity "dummy" {
+    query = <<-EOF
+        SELECT 1 AS dummy_key, 'dummy1' AS dummy_name
+        UNION ALL
+        SELECT 2, 'dummy2'
+        UNION ALL
+        SELECT 3, 'dummy3'
+    EOF
+
+    dimension "dummy_key" {
+        label = "Dummy Key"
+        type = "number"
+        description = "Primary key for dummy data"
+        expr = "dummy_key"
+    }
+
+    dimension "dummy_name" {
+        label = "Dummy Name"
+        type = "text"
+        description = "Dummy name"
+        expr = "dummy_name"
+    }
+
+    measure "count" {
+        label = "Count"
+        type = "number"
+        description = "Count of records"
+        aggregation_type = "count"
+        expr = "dummy_key"
+    }
+
+    relationship "dummy_to_another_dummy" {
+        label = "dummy surr join"
+        type = "one_to_one"
+        expr = "dummy.dummy_key = another_dummy.dummy_key"
+    }
+}
+
+entity "another_dummy" {
+    query = <<-EOF
+        SELECT 1 AS dummy_key, 'dummy1' AS dummy_name
+        UNION ALL
+        SELECT 2, 'dummy2'
+        UNION ALL
+        SELECT 3, 'dummy3'
+    EOF
+
+    dimension "dummy_key" {
+        label = "Dummy Key"
+        type = "text"
+        description = "Primary key for dummy data"
+        expr = "dummy_key"
+    }
+
+    dimension "dummy_name" {
+        label = "Dummy Name"
+        type = "text"
+        description = "Dummy name"
+        expr = "dummy_name"
+    }
+}

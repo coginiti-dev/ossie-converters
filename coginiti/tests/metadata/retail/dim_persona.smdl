@@ -1,0 +1,54 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Customer dimension entity
+// Maps to the dim_persona table containing customer information
+
+entity "dim_persona" {
+  table_name = "dim_persona"
+  primary_key = ["persona_key"]
+  label = "Persona Dimension"
+  description = "Customer dimension containing persona information"
+
+  dimension "persona_key" {
+    label = "Persona Key"
+    type = "text"
+    description = "Primary key for customer persona"
+    expr = "persona_key"
+  }
+
+  dimension "first_name" {
+    label = "First Name"
+    type = "text"
+    description = "Customer first name"
+    expr = "first_name"
+  }
+
+  dimension "last_name" {
+    label = "Last Name"
+    type = "text"
+    description = "Customer last name"
+    expr = "last_name"
+  }
+
+  dimension "full_name" {
+    label = "Full Name"
+    type = "text"
+    description = "Full customer name (computed field)"
+    expr = "first_name || ' ' || last_name"
+  }
+}

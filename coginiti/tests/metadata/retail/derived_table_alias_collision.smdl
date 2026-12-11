@@ -1,0 +1,67 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// A query entity whose SQL already spells the alias the derived-table rewrite
+// generates, in the same FROM scope as a derived table that has none.
+//
+// `rewrite_derived_table_aliases` names anonymous derived tables `__subquery_N`
+// counting from zero. A query entity's SQL reaches the final statement verbatim,
+// so this entity puts an explicit `__subquery_0` beside an anonymous subquery the
+// pass has to name: reusing the number makes the warehouse refuse the statement
+// over a duplicate correlation name. The entity carries no physical table on
+// purpose -- the collision is a property of the generated SQL, not of any data.
+
+entity "alias_collision" {
+    query = <<-EOF
+        SELECT a, b
+        FROM (SELECT 1 AS a) CROSS JOIN (SELECT 2 AS b) AS __subquery_0
+    EOF
+
+    dimension "a" {
+        label = "A"
+        type  = "number"
+        expr  = "a"
+    }
+
+    dimension "b" {
+        label = "B"
+        type  = "number"
+        expr  = "b"
+    }
+}
+
+// The same collision spelled in upper case. An unquoted identifier reaches the
+// warehouse folded -- Postgres lower-cases it -- so `__SUBQUERY_0` occupies the
+// generated name even though the two differ byte for byte.
+entity "alias_collision_upper" {
+    query = <<-EOF
+        SELECT a, b
+        FROM (SELECT 1 AS a) CROSS JOIN (SELECT 2 AS b) AS __SUBQUERY_0
+    EOF
+
+    dimension "a" {
+        label = "A"
+        type  = "number"
+        expr  = "a"
+    }
+
+    dimension "b" {
+        label = "B"
+        type  = "number"
+        expr  = "b"
+    }
+}

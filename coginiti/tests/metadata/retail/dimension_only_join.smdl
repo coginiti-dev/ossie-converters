@@ -1,0 +1,96 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Reproduction fixture: a fact-to-dimension join whose
+// select list takes nothing from the fact — no fact column, no MEASURE — renders
+// the fact's derived subquery under the dimension's alias. Both subqueries then
+// carry one alias, the ON clause still names the fact alias, and Postgres
+// refuses the statement with `table name "p" specified more than once`.
+//
+// A select list without a fact column or a MEASURE lowers to an `Aggregate`
+// with no aggregate expressions, and `anchor_subquery_alias_under_empty_aggregate`
+// wraps that aggregate's input in a `SubqueryAlias` named after the first
+// GROUP BY qualifier. Where the input is a `Join`, the alias has to wrap the
+// whole join; it instead lands on the join's left relation.
+//
+// What makes it visible here and not in the other retail fixtures: the two
+// entities expose no column name in common. The retail entities name a join key
+// the same on both sides (`product_key = product_key`), so the join output holds
+// two columns called `product_key` and the unparser emits a projection to rename
+// one of them — a projection that happens to give the alias something to wrap.
+// With `product_f_key` against `product_id` there is nothing to disambiguate, no
+// projection, and the alias collapses onto the left input.
+//
+// Shaped after the shop_ease model attached to the card, where `sales` reads
+// `product_id` as `product_f_key` while `product` keeps `product_id`. Physical
+// tables are the self-contained orphan_* ones (tests/data/retail/orphan_sales.csv,
+// orphan_dim.csv), so this fixture adds no blast radius to the shared
+// dim_offering_item / fact_* entities.
+
+entity "bug_sales" {
+  table_name = "orphan_sales"
+  label      = "Sales transactions"
+
+  dimension "sale_id" {
+    type = "integer"
+    expr = "sale_key"
+  }
+
+  // Renamed away from the physical column, so it shares no name with the
+  // dimension entity's key. That disjointness is the point of the fixture.
+  dimension "product_f_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  measure "sales_count" {
+    type             = "number"
+    aggregation_type = "count"
+    expr             = "sale_key"
+  }
+
+  measure "revenue" {
+    type             = "number"
+    aggregation_type = "sum"
+    expr             = "amount"
+  }
+
+  relationship "product_rel" {
+    type = "many_to_one"
+    expr = "bug_sales.product_f_key = bug_product.product_id"
+  }
+}
+
+entity "bug_product" {
+  table_name = "orphan_dim"
+  label      = "Product Dimension"
+
+  dimension "product_id" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  dimension "name" {
+    type = "text"
+    expr = "product_name"
+  }
+
+  dimension "category" {
+    type = "text"
+    expr = "category"
+  }
+}

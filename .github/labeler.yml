@@ -32,6 +32,10 @@ converter/bigquery:
   - changed-files:
       - any-glob-to-any-file: 'bigquery/**'
 
+converter/coginiti:
+  - changed-files:
+      - any-glob-to-any-file: 'coginiti/**'
+
 converter/cube:
   - changed-files:
       - any-glob-to-any-file: 'cube/**'

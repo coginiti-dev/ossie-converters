@@ -1,0 +1,501 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+entity "measure_filter" {
+    query = <<-EOF
+        SELECT 1 AS id, 'completed' AS status, 100.0 AS amount, 'C1' AS customer_id, 'West' AS region, 'X' AS status_label,
+               DATE '2026-01-01' AS order_date, TIMESTAMP '2026-01-01 09:00:00' AS created_at,
+               CAST(0.10 AS DOUBLE PRECISION) AS discount, TRUE AS is_priority
+        UNION ALL SELECT 2, 'completed', 200.0, 'C2', 'East', 'X',
+               DATE '2026-01-02', TIMESTAMP '2026-01-02 14:30:00',
+               CAST(0.20 AS DOUBLE PRECISION), FALSE
+        UNION ALL SELECT 3, 'pending',   150.0, 'C1', 'West', 'X',
+               DATE '2026-01-03', TIMESTAMP '2026-01-03 11:15:00',
+               CAST(NULL AS DOUBLE PRECISION), TRUE
+        UNION ALL SELECT 4, 'completed', 50.0,  'C3', 'East', 'X',
+               DATE '2026-01-04', TIMESTAMP '2026-01-04 17:45:00',
+               CAST(0.05 AS DOUBLE PRECISION), FALSE
+        UNION ALL SELECT 5, 'cancelled', 300.0, 'C2', 'West', 'X',
+               DATE '2026-01-05', TIMESTAMP '2026-01-05 08:00:00',
+               CAST(NULL AS DOUBLE PRECISION), FALSE
+        UNION ALL SELECT 6, 'completed', 120.0, 'C4', 'East', 'X',
+               DATE '2026-01-06', TIMESTAMP '2026-01-06 22:30:00',
+               CAST(0.15 AS DOUBLE PRECISION), TRUE
+    EOF
+
+    dimension "id" {
+        type = "number"
+        expr = "id"
+    }
+
+    dimension "status" {
+        type = "text"
+        expr = "status"
+    }
+
+    dimension "region" {
+        type = "text"
+        expr = "region"
+    }
+
+    dimension "customer_id" {
+        type = "text"
+        expr = "customer_id"
+    }
+
+    dimension "is_completed" {
+        type = "bool"
+        expr = "status = 'completed'"
+        hidden = true
+    }
+
+    dimension "is_high_value" {
+        type = "bool"
+        expr = "amount > 100"
+        hidden = true
+    }
+
+    dimension "is_pending" {
+        type = "bool"
+        expr = "status = 'pending'"
+        hidden = true
+    }
+
+    dimension "is_active_or_pending" {
+        type = "bool"
+        expr = "status = 'completed' OR status = 'pending'"
+        hidden = true
+    }
+
+    dimension "is_big_completed" {
+        type = "bool"
+        expr = "status = 'completed' AND amount > 100"
+        hidden = true
+    }
+
+    dimension "is_mid_range" {
+        type = "bool"
+        expr = "amount BETWEEN 100 AND 200"
+        hidden = true
+    }
+
+    dimension "is_open" {
+        type = "bool"
+        expr = "status IN ('completed','pending')"
+        hidden = true
+    }
+
+    # Shadows the physical column `status_label` (which is always 'X').
+    # A correctly-resolving filter on `status_label` should expand to the dimension's expr (`status`).
+    dimension "status_label" {
+        type = "text"
+        expr = "status"
+        hidden = true
+    }
+
+    # --- Group D: data-type coverage ---
+
+    dimension "order_date" {
+        type = "date"
+        expr = "order_date"
+    }
+
+    dimension "created_at" {
+        type = "datetime"
+        expr = "created_at"
+        hidden = true
+    }
+
+    dimension "discount" {
+        type = "number"
+        expr = "discount"
+        hidden = true
+    }
+
+    dimension "is_priority" {
+        type = "bool"
+        expr = "is_priority"
+        hidden = true
+    }
+
+    measure "revenue" {
+        label = "Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+    }
+
+    measure "completed_revenue" {
+        label = "Completed Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "status = 'completed'"
+    }
+
+    measure "large_completed_revenue" {
+        label = "Large Completed Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "status = 'completed' AND amount > 100"
+    }
+
+    measure "completed_order_count" {
+        label = "Completed Orders"
+        type = "number"
+        aggregation_type = "count"
+        expr = "id"
+        filter = "status = 'completed'"
+    }
+
+    measure "completed_unique_customers" {
+        label = "Unique Completed Customers"
+        type = "number"
+        aggregation_type = "count_distinct"
+        expr = "customer_id"
+        filter = "status = 'completed'"
+    }
+
+    measure "active_revenue" {
+        label = "Active Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "is_completed"
+    }
+
+    measure "high_value_completed_revenue" {
+        label = "High-Value Completed Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "is_completed AND is_high_value"
+    }
+
+    # --- Group A: acceptance-criteria scenarios ---
+
+    measure "pending_revenue" {
+        label = "Pending Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "status = 'pending'"
+    }
+
+    measure "cancelled_revenue" {
+        label = "Cancelled Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "status = 'cancelled'"
+    }
+
+    measure "completed_or_pending_revenue" {
+        label = "Completed or Pending Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "status = 'completed' OR status = 'pending'"
+    }
+
+    measure "completed_avg" {
+        label = "Avg Completed Amount"
+        type = "number"
+        aggregation_type = "avg"
+        expr = "amount"
+        filter = "status = 'completed'"
+    }
+
+    measure "completed_min" {
+        label = "Min Completed Amount"
+        type = "number"
+        aggregation_type = "min"
+        expr = "amount"
+        filter = "status = 'completed'"
+    }
+
+    measure "completed_max" {
+        label = "Max Completed Amount"
+        type = "number"
+        aggregation_type = "max"
+        expr = "amount"
+        filter = "status = 'completed'"
+    }
+
+    measure "huge_completed_revenue" {
+        label = "Huge Completed Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "status = 'completed' AND amount > 1000"
+    }
+
+    measure "huge_completed_count" {
+        label = "Huge Completed Count"
+        type = "number"
+        aggregation_type = "count"
+        expr = "id"
+        filter = "status = 'completed' AND amount > 1000"
+    }
+
+    # --- Group B: dimension-expansion precedence cases ---
+
+    measure "active_or_pending_high_value_revenue" {
+        label = "Active-or-Pending High-Value Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "is_active_or_pending AND is_high_value"
+    }
+
+    measure "not_active_or_pending_revenue" {
+        label = "Not Active-or-Pending Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "NOT is_active_or_pending"
+    }
+
+    measure "big_completed_or_pending_revenue" {
+        label = "Big-Completed or Pending Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "is_big_completed OR is_pending"
+    }
+
+    measure "mid_range_completed_revenue" {
+        label = "Mid-Range Completed Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "is_mid_range AND is_completed"
+    }
+
+    measure "not_open_revenue" {
+        label = "Not Open Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "NOT is_open"
+    }
+
+    # --- Group C: identifier resolution in filters ---
+
+    measure "shadowed_completed_revenue" {
+        label = "Shadowed Completed Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "status_label = 'completed'"
+    }
+
+    # --- Group D: data-type & operator coverage ---
+
+    # Date column with comparison
+    measure "early_revenue" {
+        label = "Early Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "order_date < CAST('2026-01-04' AS DATE)"
+    }
+
+    # Date column with BETWEEN
+    measure "range_revenue" {
+        label = "Range Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "order_date BETWEEN CAST('2026-01-02' AS DATE) AND CAST('2026-01-04' AS DATE)"
+    }
+
+    # Datetime column with comparison
+    measure "morning_revenue" {
+        label = "Morning Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "created_at < CAST('2026-01-04 00:00:00' AS TIMESTAMP)"
+    }
+
+    # NULL handling — IS NOT NULL
+    measure "discounted_revenue" {
+        label = "Discounted Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "discount IS NOT NULL"
+    }
+
+    # NULL handling — IS NULL
+    measure "undiscounted_revenue" {
+        label = "Undiscounted Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "discount IS NULL"
+    }
+
+    # Numeric comparison on a nullable column (NULL rows are excluded by SQL three-valued logic)
+    measure "large_discount_revenue" {
+        label = "Large Discount Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "discount > 0.10"
+    }
+
+    # Bool dimension referencing a real bool column
+    measure "priority_revenue" {
+        label = "Priority Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "is_priority"
+    }
+
+    # Bool column with explicit equality
+    measure "priority_explicit_revenue" {
+        label = "Priority Explicit Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "is_priority = TRUE"
+    }
+
+    # Bool column negated
+    measure "non_priority_revenue" {
+        label = "Non-Priority Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "NOT is_priority"
+    }
+
+    # Integer column with IN list
+    measure "id_in_list_revenue" {
+        label = "ID In-List Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "id IN (1, 2, 3)"
+    }
+
+    # Integer column with comparison
+    measure "id_gte_revenue" {
+        label = "ID >= 4 Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "id >= 4"
+    }
+
+    # Function call inside filter expression
+    measure "case_insensitive_completed_revenue" {
+        label = "Case-insensitive Completed Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "LOWER(status) = 'completed'"
+    }
+
+    # LIKE pattern
+    measure "like_customer_revenue" {
+        label = "LIKE Customer Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "customer_id LIKE 'C%'"
+    }
+
+    # Arithmetic in filter
+    measure "double_amount_high_revenue" {
+        label = "Double-Amount High Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "amount"
+        filter = "amount * 2 > 300"
+    }
+
+    # --- Group E: NULL in aggregated expr (post-filter NULL handling) ---
+
+    # Aggregated expr `discount` is NULL for ids 3 and 5.
+    # Filter matches ids 1,2,3,4,6. SUM ignores the NULL → 0.10+0.20+0.05+0.15 = 0.50.
+    measure "completed_or_pending_discount_sum" {
+        label = "Completed or Pending Discount Sum"
+        type = "number"
+        aggregation_type = "sum"
+        expr = "discount"
+        filter = "status = 'completed' OR status = 'pending'"
+    }
+
+    # Same filter, COUNT(expr). COUNT ignores NULL expr values.
+    # 5 rows match the filter; 4 have a non-NULL discount.
+    measure "completed_or_pending_discount_count" {
+        label = "Completed or Pending Discount Count"
+        type = "number"
+        aggregation_type = "count"
+        expr = "discount"
+        filter = "status = 'completed' OR status = 'pending'"
+    }
+
+    # --- Group F: COUNT(*) path ---
+    # Two supported ways to spell a row-count measure. Both produce the same
+    # SQL shape: COUNT(CASE WHEN filter THEN 1 END). Distinct from
+    # `completed_order_count`, which uses count(id).
+
+    # Form 1: aggregation_type = "custom" + expr = "count(*)"
+    measure "completed_order_count_star_custom" {
+        label = "Completed Orders (custom count(*))"
+        type  = "number"
+        aggregation_type = "custom"
+        expr   = "count(*)"
+        filter = "status = 'completed'"
+    }
+
+    # Form 2: aggregation_type = "count" + expr = "1"
+    measure "completed_order_count_star_literal" {
+        label = "Completed Orders (count + 1)"
+        type  = "number"
+        aggregation_type = "count"
+        expr   = "1"
+        filter = "status = 'completed'"
+    }
+}
+
+# Regression fixture: aggregation_type = "count" + expr = "*" is NOT a
+# supported form (see the refactor that dropped it). Querying this entity
+# must fail at plan time with "Bare `*` is not a valid scalar expression".
+# Row counts use Form 1 or Form 2 above. Kept in its own entity so the
+# broken measure cannot be reached by any other test's projection.
+entity "measure_filter_rejected_star" {
+    query = "SELECT 1 AS id"
+
+    dimension "id" {
+        type = "number"
+        expr = "id"
+    }
+
+    measure "bad_row_count" {
+        label = "Invalid Row Count (count + *)"
+        type  = "number"
+        aggregation_type = "count"
+        expr   = "*"
+    }
+}

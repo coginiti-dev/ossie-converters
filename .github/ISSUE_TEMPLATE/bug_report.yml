@@ -33,6 +33,7 @@ body:
         - atlan
         - bigquery
         - celonis
+        - coginiti
         - cube
         - databricks
         - dbt

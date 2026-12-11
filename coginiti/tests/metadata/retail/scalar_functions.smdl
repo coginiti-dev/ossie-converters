@@ -1,0 +1,205 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Column-backed inputs keep scalar functions from folding in DataFusion.
+// Reuse the existing physical fixture tables on every platform.
+
+entity "function_strings" {
+    query = <<-SQL
+        SELECT sales_detail_key AS id,
+               CASE
+                   WHEN sales_detail_key = 1 THEN 'abć ' WHEN sales_detail_key = 2 THEN 'ab' WHEN sales_detail_key = 3 THEN ''
+                   WHEN sales_detail_key = 5 THEN '😀x ' WHEN sales_detail_key = 6 THEN 'ab  ' WHEN sales_detail_key = 7 THEN 'ab' WHEN sales_detail_key = 8 THEN 'ab'
+               END AS s,
+               CASE
+                   WHEN sales_detail_key = 1 THEN 'ab' WHEN sales_detail_key = 2 THEN 'b' WHEN sales_detail_key = 3 THEN ''
+                   WHEN sales_detail_key = 5 THEN '😀' WHEN sales_detail_key = 6 THEN ' ' WHEN sales_detail_key = 7 THEN 'a'
+               END AS part,
+               CASE
+                   WHEN sales_detail_key = 1 THEN 3 WHEN sales_detail_key = 2 THEN 3 WHEN sales_detail_key = 3 THEN 3
+                   WHEN sales_detail_key = 5 THEN 1 WHEN sales_detail_key = 6 THEN 0 WHEN sales_detail_key = 7 THEN -1
+               END AS n,
+               CASE
+                   WHEN sales_detail_key = 3 THEN 0 WHEN sales_detail_key = 4 THEN -1 WHEN sales_detail_key = 6 THEN 8 WHEN sales_detail_key = 7 THEN -1 ELSE 1
+               END AS start_pos
+        FROM fact_sales_detail
+        WHERE sales_detail_key <= 8
+    SQL
+    dimension "id" {
+        type = "integer"
+        expr = "id"
+    }
+    dimension "s" {
+        type = "text"
+        expr = "s"
+    }
+    dimension "part" {
+        type = "text"
+        expr = "part"
+    }
+    dimension "n" {
+        type = "integer"
+        expr = "n"
+    }
+    dimension "start_pos" {
+        type = "integer"
+        expr = "start_pos"
+    }
+}
+
+entity "function_values" {
+    query = <<-SQL
+        SELECT id,
+               CASE WHEN id = 1 THEN 8 WHEN id = 2 THEN 4 WHEN id = 3 THEN 1 END AS x,
+               CASE WHEN id = 1 THEN TRUE WHEN id = 2 THEN FALSE END AS b,
+               CASE WHEN id = 1 THEN 2024 WHEN id = 2 THEN 1 WHEN id = 3 THEN 9999 END AS y,
+               CASE WHEN id = 1 THEN 2 WHEN id = 3 THEN 12 ELSE 1 END AS m,
+               CASE WHEN id = 1 THEN 29 WHEN id = 3 THEN 31 ELSE 1 END AS d,
+               CASE WHEN id = 1 THEN '2024-03-31' WHEN id = 2 THEN '0001-01-01' WHEN id = 3 THEN '9999-12-31' END AS s
+        FROM numeric_real_table
+    SQL
+    dimension "id" {
+        type = "integer"
+        expr = "id"
+    }
+    dimension "x" {
+        type = "float"
+        expr = "x"
+    }
+    dimension "b" {
+        type = "bool"
+        expr = "b"
+    }
+    dimension "y" {
+        type = "integer"
+        expr = "y"
+    }
+    dimension "m" {
+        type = "integer"
+        expr = "m"
+    }
+    dimension "d" {
+        type = "integer"
+        expr = "d"
+    }
+    dimension "s" {
+        type = "text"
+        expr = "s"
+    }
+}
+
+entity "function_dates" {
+    query = <<-SQL
+        SELECT id, CASE WHEN id = 1 THEN 'millisecond' ELSE 'microsecond' END AS unit_name,
+               TIMESTAMP '2024-03-31 10:20:30.123456' AS ts
+        FROM numeric_real_table
+    SQL
+    dimension "id" {
+        type = "integer"
+        expr = "id"
+    }
+    dimension "unit_name" {
+        type = "text"
+        expr = "unit_name"
+    }
+    dimension "ts" {
+        type = "datetime"
+        expr = "ts"
+    }
+}
+
+entity "function_decimal_limits" {
+    query = <<-SQL
+        SELECT id,
+               CASE
+                   WHEN id = 1 THEN '999999999999999999999.9999999999'
+                   WHEN id = 2 THEN '-999999999999999999999.9999999999'
+                   WHEN id = 3 THEN '1000000000000000000000.0000000000'
+               END AS s
+        FROM numeric_real_table
+    SQL
+    dimension "id" {
+        type = "integer"
+        expr = "id"
+    }
+    dimension "s" {
+        type = "text"
+        expr = "s"
+    }
+    measure "amount" {
+        type = "decimal"
+        expr = "CAST(s AS DECIMAL(38,10))"
+        aggregation_type = "sum"
+    }
+}
+
+// Unicode, trailing spaces, empty strings and NULL in table-backed inputs.
+// Column-dependent values prevent constant folding of the tested functions.
+entity "function_string_edges" {
+    query = <<-SQL
+        SELECT sales_detail_key AS id,
+               CASE WHEN sales_detail_key = 1 THEN 'banana'
+                    WHEN sales_detail_key = 2 THEN 'ąć😀  '
+                    WHEN sales_detail_key = 3 THEN 'xy'
+                    WHEN sales_detail_key = 5 THEN 'abc'
+                    WHEN sales_detail_key = 6 THEN '' END AS s,
+               CASE WHEN sales_detail_key = 1 THEN 'a'
+                    WHEN sales_detail_key = 2 THEN '😀  '
+                    WHEN sales_detail_key = 3 THEN 'longsuffix'
+                    WHEN sales_detail_key = 4 THEN 'x'
+                    WHEN sales_detail_key = 6 THEN '' END AS p,
+               CASE WHEN sales_detail_key = 1 THEN 3
+                    WHEN sales_detail_key = 2 THEN 10
+                    WHEN sales_detail_key IN (3,4) THEN 2
+                    WHEN sales_detail_key = 6 THEN 0 END AS n
+        FROM fact_sales_detail
+        WHERE sales_detail_key <= 6
+    SQL
+    dimension "id" {
+        type = "integer"
+        expr = "id"
+    }
+    dimension "s" {
+        type = "text"
+        expr = "s"
+    }
+    dimension "p" {
+        type = "text"
+        expr = "p"
+    }
+    dimension "n" {
+        type = "integer"
+        expr = "n"
+    }
+}
+
+entity "function_math_values" {
+    query = <<-SQL
+        SELECT sales_detail_key AS id,
+               CASE WHEN sales_detail_key <= 4 THEN sales_detail_key END AS x
+        FROM fact_sales_detail
+        WHERE sales_detail_key <= 5
+    SQL
+    dimension "id" {
+        type = "integer"
+        expr = "id"
+    }
+    dimension "x" {
+        type = "integer"
+        expr = "x"
+    }
+}

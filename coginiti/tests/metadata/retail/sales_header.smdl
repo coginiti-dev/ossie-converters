@@ -1,0 +1,212 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+entity "sales_header" {
+  table_name = "fact_sales_header"
+  primary_key = ["sales_header_key"]
+  label = "Sales Header"
+  description = "Sales transaction headers"
+
+  dimension "sales_header_key" {
+    label = "Sales Header Key"
+    type = "number"
+    description = "Primary key for sales header"
+    expr = "sales_header_key"
+  }
+
+  dimension "transaction_datetime" {
+    label = "Transaction Datetime"
+    type = "datetime"
+    description = "Date and time when the transaction occurred"
+    expr = "transaction_datetime"
+  }
+
+  # Day-grain roll-up of the timestamp. Used by tests/sql/measure_fanout.slt
+  # (scenario 63) to group a header-grain SUM at a grain coarser than the owner,
+  # mirroring Looker's "orders by date" fan-trap example.
+  dimension "transaction_date" {
+    label = "Transaction Date"
+    type = "date"
+    description = "Calendar date of the transaction"
+    expr = "CAST(transaction_datetime AS DATE)"
+  }
+
+  dimension "persona_key" {
+    label = "Persona Key"
+    type = "text"
+    description = "Foreign key to customer persona"
+    expr = "persona_key"
+  }
+
+  measure "first_transaction_date" {
+    type = "datetime"
+    aggregation_type = "min"
+    expr = "transaction_datetime"
+  }
+
+  measure "header_key_sum" {
+    label = "Header Key Sum"
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "sales_header_key"
+  }
+
+  # Header-grain additive measure over a column whose values repeat across rows
+  # (headers 1 and 4 both = 50). Used by tests/sql/measure_fanout.slt (scenario 64)
+  # to prove fanout dedup keys on the primary key, not on the measure value: the
+  # two equal 50s must sum to 100, not collapse to 50.
+  measure "order_total_sum" {
+    label = "Order Total Sum"
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "order_total"
+  }
+
+  # Nullable-column measures used by tests/sql/measure_fanout.slt (scenarios 65-67)
+  # to verify NULL handling and the COUNT fork under fanout. Only headers 1 and 4
+  # carry a coupon (100, 200); headers 2, 3, 5 are NULL.
+  measure "coupon_amount_sum" {
+    label = "Coupon Amount Sum"
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "coupon_amount"
+  }
+
+  measure "coupon_amount_avg" {
+    label = "Coupon Amount Average"
+    type = "number"
+    aggregation_type = "avg"
+    expr = "coupon_amount"
+  }
+
+  # COUNT over a NULLABLE column: counts non-null coupons (the SQL COUNT(col)
+  # semantics), which is distinct from header_count = COUNT(sales_header_key)
+  # (count of orders / deduped primary keys).
+  measure "coupon_count" {
+    label = "Coupon Count"
+    type = "integer"
+    aggregation_type = "count"
+    expr = "coupon_amount"
+  }
+
+  measure "header_key_avg" {
+    label = "Header Key Average"
+    type = "number"
+    aggregation_type = "avg"
+    expr = "sales_header_key"
+  }
+
+  measure "header_count" {
+    label = "Header Count"
+    type = "integer"
+    aggregation_type = "count"
+    expr = "sales_header_key"
+  }
+
+  # MAX / COUNT_DISTINCT are unaffected by fan-out duplication (see the fan-out
+  # documentation of the semantic layer). Used by tests/sql/measure_fanout.slt
+  # (scenarios 68-71) to pin that the engine leaves them unprotected yet still
+  # returns the correct value under a fan-out join, including alongside a
+  # protected SUM in the same query.
+  measure "header_key_max" {
+    label = "Header Key Max"
+    type = "integer"
+    aggregation_type = "max"
+    expr = "sales_header_key"
+  }
+
+  measure "distinct_persona_count" {
+    label = "Distinct Persona Count"
+    type = "integer"
+    aggregation_type = "count_distinct"
+    expr = "persona_key"
+  }
+
+  measure "header_key_median" {
+    label = "Header Key Median"
+    type = "number"
+    aggregation_type = "median"
+    expr = "sales_header_key"
+  }
+
+  measure "double_header_key_median" {
+    label = "Double Header Key Median"
+    type = "number"
+    expr = "header_key_median * 2"
+  }
+
+  measure "header_key_custom_min" {
+    label = "Header Key Custom Minimum"
+    type = "integer"
+    aggregation_type = "custom"
+    expr = "MIN(sales_header_key)"
+  }
+
+  # Filtered measure used in tests/sql/measure_fanout.slt, paired with
+  # sales_detail.high_qty_quantity to exercise two joined entities each contributing
+  # their own filtered aggregate. Filter chosen to be platform-neutral.
+  # Matches header rows with persona_key = 'CUST001' → keys 1 and 4 → count = 2.
+  measure "cust001_header_count" {
+    label = "CUST001 Header Count"
+    type = "integer"
+    aggregation_type = "count"
+    expr = "sales_header_key"
+    filter = "persona_key = 'CUST001'"
+  }
+
+  # Looker-style symmetric-aggregate probe used by Group H: SUM over a header-grain
+  # numeric column (here we reuse sales_header_key as the "total" proxy) filtered to
+  # CUST001. At header grain: 1 + 4 = 5. If a child fact (sales_detail) joins in and
+  # the semantic layer fails to dedup on the multiplied cube's primary_key, the SUM
+  # gets inflated by the one_to_many fan-out: each CUST001 header is paired with
+  # 2 detail rows, so the naive result is 1+1+4+4 = 10.
+  # See https://docs.cloud.google.com/looker/docs/best-practices/understanding-symmetric-aggregates
+  # and Cube.js "Joins between cubes" for the deduplication contract we want.
+  measure "cust001_header_key_sum" {
+    label = "CUST001 Header Key Sum"
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "sales_header_key"
+    filter = "persona_key = 'CUST001'"
+  }
+
+  # Derived fanout probe. The concrete filtered SUM is protected at header
+  # grain before this post-aggregate expression is evaluated.
+  measure "double_cust001_header_key_sum" {
+    label = "Double CUST001 Header Key Sum"
+    type = "integer"
+    expr = "cust001_header_key_sum * 2"
+  }
+
+  measure "triple_cust001_header_key_sum" {
+    label = "Triple CUST001 Header Key Sum"
+    type = "integer"
+    expr = "double_cust001_header_key_sum + cust001_header_key_sum"
+  }
+
+  measure "combined_header_key_sum" {
+    label = "Combined Header Key Sum"
+    type = "integer"
+    expr = "header_key_sum + cust001_header_key_sum"
+  }
+
+  relationship "persona" {
+    label = "Persona"
+    type = "many_to_one"
+    expr = "sales_header.persona_key = dim_persona.persona_key"
+  }
+}

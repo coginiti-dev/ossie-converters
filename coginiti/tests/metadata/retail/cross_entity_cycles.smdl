@@ -1,0 +1,255 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Fixtures for cycling / circular cross-entity reference scenarios.
+// All entities reuse existing CSV-backed tables (fact_returns_detail,
+// dim_offering_item, fact_sales_detail, fact_sales_header, dim_persona)
+// so no new data fixtures are required.
+
+// ----------------------------------------------------------------------
+// G7a: bidirectional relationships + mutual cross-entity dims pointing
+// to PLAIN COLUMNS on the other side. Not a true cycle — querying either
+// side requires a single LEFT JOIN hop. Proves dep collection and BFS
+// are cycle-safe in this shape.
+// ----------------------------------------------------------------------
+entity "cycle_a" {
+  table_name = "fact_returns_detail"
+
+  dimension "return_key" {
+    type = "integer"
+    expr = "return_key"
+  }
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  dimension "reason" {
+    type = "text"
+    expr = "reason"
+  }
+
+  // Cross-entity dim resolving to a physical column on cycle_b.
+  dimension "product_name_via_b" {
+    type = "text"
+    expr = "cycle_b.item_name_col"
+  }
+
+  relationship "to_b" {
+    type = "many_to_one"
+    expr = "cycle_a.product_key = cycle_b.offering_key"
+  }
+}
+
+entity "cycle_b" {
+  table_name = "dim_offering_item"
+
+  dimension "offering_key" {
+    type = "text"
+    expr = "offering_item_key"
+  }
+
+  dimension "item_name_col" {
+    type = "text"
+    expr = "item_name"
+  }
+
+  // Cross-entity dim pointing BACK to cycle_a (plain column, not cross-entity
+  // on A). This is the bit that makes the pair bidirectional at the
+  // cross-entity-ref level, not just at the relationship level.
+  dimension "reason_via_a" {
+    type = "text"
+    expr = "cycle_a.reason"
+  }
+
+  relationship "to_a" {
+    type = "one_to_many"
+    expr = "cycle_b.offering_key = cycle_a.product_key"
+  }
+}
+
+// ----------------------------------------------------------------------
+// G7b: transitive A -> B -> C cross-entity chain where B's dim is itself
+// a cross-entity ref (expr = "C.name").
+// ----------------------------------------------------------------------
+entity "chain_a" {
+  table_name = "fact_sales_detail"
+
+  dimension "detail_key" {
+    type = "integer"
+    expr = "sales_detail_key"
+  }
+
+  dimension "sales_header_key" {
+    type = "number"
+    expr = "sales_header_key"
+  }
+
+  dimension "full_name_via_b_via_c" {
+    type = "text"
+    expr = "chain_b.first_name_via_c"
+  }
+
+  relationship "to_b" {
+    type = "many_to_one"
+    expr = "chain_a.sales_header_key = chain_b.sales_header_key"
+  }
+}
+
+entity "chain_b" {
+  table_name = "fact_sales_header"
+
+  dimension "sales_header_key" {
+    type = "number"
+    expr = "sales_header_key"
+  }
+
+  dimension "persona_key" {
+    type = "text"
+    expr = "persona_key"
+  }
+
+  dimension "first_name_via_c" {
+    type = "text"
+    expr = "chain_c.first_name"
+  }
+
+  relationship "to_c" {
+    type = "many_to_one"
+    expr = "chain_b.persona_key = chain_c.persona_key"
+  }
+}
+
+entity "chain_c" {
+  table_name = "dim_persona"
+
+  dimension "persona_key" {
+    type = "text"
+    expr = "persona_key"
+  }
+
+  dimension "first_name" {
+    type = "text"
+    expr = "first_name"
+  }
+}
+
+// ----------------------------------------------------------------------
+// G7c: genuine mutual cross-entity dim cycle.
+//   cycle_left.label  = "cycle_right.label"
+//   cycle_right.label = "cycle_left.label"
+// validate_field_recursive does not descend through cross-entity refs
+// (semantic_graph.rs:194-202), so the SMDL loads. At query time the
+// resolver lands on a Column("cycle_left.label") against cycle_right's
+// physical table (dim_offering_item), which has no "label" column.
+// Expected: clear runtime error (not an infinite loop).
+// ----------------------------------------------------------------------
+entity "cycle_left" {
+  table_name = "fact_returns_detail"
+
+  dimension "return_key" {
+    type = "integer"
+    expr = "return_key"
+  }
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  dimension "label" {
+    type = "text"
+    expr = "cycle_right.label"
+  }
+
+  relationship "to_right" {
+    type = "many_to_one"
+    expr = "cycle_left.product_key = cycle_right.offering_key"
+  }
+}
+
+entity "cycle_right" {
+  table_name = "dim_offering_item"
+
+  dimension "offering_key" {
+    type = "text"
+    expr = "offering_item_key"
+  }
+
+  dimension "label" {
+    type = "text"
+    expr = "cycle_left.label"
+  }
+
+  relationship "to_left" {
+    type = "one_to_many"
+    expr = "cycle_right.offering_key = cycle_left.product_key"
+  }
+}
+
+// ----------------------------------------------------------------------
+// G7d: entity-qualified self-reference. resolve_cross_entity_column
+// returns None when rel_name == entity.name, so this is treated as a
+// local reference — no JOIN is injected, and the dim behaves like a
+// plain local dim on product_key.
+// ----------------------------------------------------------------------
+entity "self_ref_sales" {
+  table_name = "fact_sales_detail"
+
+  dimension "detail_key" {
+    type = "integer"
+    expr = "sales_detail_key"
+  }
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  dimension "self_aliased" {
+    type = "text"
+    expr = "self_ref_sales.product_key"
+  }
+}
+
+// ----------------------------------------------------------------------
+// G7f: Regression for eager-validation bug.
+// leaf_for_cycle → cycle_left → cycle_right is the implicit-join path.
+// cycle_left is materialized as an intermediate via resolve_entity_plan()
+// with empty referenced_fields, so compute_needed_fields falls back to
+// all fields and validate_for_query trips on cycle_left.label's
+// cycle_path even though the query never references `label`.
+// ----------------------------------------------------------------------
+entity "leaf_for_cycle" {
+  table_name = "fact_sales_detail"
+
+  dimension "sales_detail_key" {
+    type = "integer"
+    expr = "sales_detail_key"
+  }
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  relationship "to_cycle_left" {
+    type = "many_to_one"
+    expr = "leaf_for_cycle.product_key = cycle_left.product_key"
+  }
+}

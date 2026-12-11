@@ -1,0 +1,66 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+entity "person" {
+  query = <<-EOF
+        SELECT 1 AS id, 'John' AS name, 10 AS supervisor_id
+        UNION ALL
+        SELECT 2, 'Bill', 10
+    EOF
+
+  dimension "id" {
+    type = "integer"
+    description = "Primary key for dummy data"
+    expr = "id"
+  }
+
+  dimension "name" {
+    label = "Name"
+    type = "text"
+    description = "Name"
+    expr = "name"
+  }
+
+  dimension "supervisor_id" {
+    type = "integer"
+    expr = "supervisor_id"
+  }
+
+  relationship "supervisors" {
+    type = "one_to_many"
+    expr = "person.supervisor_id = supervisor.id"
+  }
+}
+
+entity "supervisor" {
+  query = <<-EOF
+        SELECT 10 AS id, 'Melissa' AS name
+    EOF
+
+  dimension "id" {
+    type = "integer"
+    description = "Primary key for dummy data"
+    expr = "id"
+  }
+
+  dimension "name" {
+    label = "Name"
+    type = "text"
+    description = "Name"
+    expr = "name"
+  }
+}

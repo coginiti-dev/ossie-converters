@@ -1,0 +1,224 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Multi-entity derived measure fixtures.
+//
+// Verifies the unified resolver's branch 3 derived-measure recursive
+// expansion: a derived measure on entity X may reference a derived
+// measure on a related entity Y, which in turn references a simple
+// measure on a third entity Z. Until the resolver was unified, the
+// X-side derived expr was rejected at line 1727 of
+// entity_generation_rule.rs ("Cross-entity derived measure reference
+// 'X' is not supported"). With the unified resolver, the chain is
+// expanded transparently.
+//
+// Also exercises the same-field dedup fix (Task 4.4): two derived
+// measures on the same source entity referencing the same
+// (target_entity, target_field) on a related entity must produce a
+// single __ce_<entity>_<field> pass-through alias, not two.
+//
+// Entity layout (all backed by existing CSVs — no new data):
+//   dm_persona  (Z, dim_persona)        — terminal of the chain
+//   dm_header   (Y, fact_sales_header)  — middle hop, holds derived
+//                                          measure that refs dm_persona
+//   dm_detail   (X, fact_sales_detail)  — query root, holds derived
+//                                          measures that ref dm_header
+//
+// Relationships are declared on the source side so find_path's BFS
+// can walk dm_detail → dm_header → dm_persona for the 3-entity chain.
+// All hops are many_to_one, matching the natural fact-to-dim grain.
+//
+// All entity names are dm_* prefixed to avoid colliding with
+// sales_detail.smdl, sales_header.smdl, dim_persona.smdl etc.
+
+entity "dm_persona" {
+  table_name = "dim_persona"
+  primary_key = ["persona_row_id"]
+  label = "Multi-entity Persona"
+
+  // Keep fanout identity distinct from the relationship key so domain scope
+  // resolution must retain it independently for the internal measure leaf.
+  dimension "persona_row_id" {
+    type = "text"
+    expr = "persona_key"
+  }
+
+  dimension "persona_key" {
+    type = "text"
+    expr = "persona_key"
+  }
+
+  dimension "first_name" {
+    type = "text"
+    expr = "first_name"
+  }
+
+  // Simple terminal measure on entity Z.
+  // Native grain (5 personas in dim_persona.csv): COUNT(persona_key) = 5.
+  measure "simple_persona_count" {
+    label = "Simple Persona Count"
+    type = "integer"
+    aggregation_type = "count"
+    expr = "persona_key"
+  }
+
+  // Exercise aggregation_type = "custom" through cross-entity ref.
+  // At native dm_persona grain (5 rows): MIN(persona_key) = "CUST001".
+  // At dm_detail grain (10 detail rows joining detail→header→persona,
+  // personas referenced: CUST001×4, CUST002×2, CUST003×2, CUST004×2):
+  //   MIN(persona_key) = "CUST001".
+  measure "min_persona_lex" {
+    label = "Min Persona Key (Custom)"
+    type = "text"
+    aggregation_type = "custom"
+    expr = "MIN(persona_key)"
+  }
+}
+
+entity "dm_header" {
+  table_name = "fact_sales_header"
+  primary_key = ["sales_header_key"]
+  label = "Multi-entity Header"
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  dimension "persona_key" {
+    type = "text"
+    expr = "persona_key"
+  }
+
+  // Simple measure used by the same-field dedup scenario below
+  // (two derived measures on dm_detail both reference this).
+  measure "simple_header_count" {
+    label = "Simple Header Count"
+    type = "integer"
+    aggregation_type = "count"
+    expr = "sales_header_key"
+  }
+
+  // Middle of the 3-entity chain: derived on Y referencing simple
+  // on Z. When resolved from dm_detail (X), this expands recursively
+  // through __ce_dm_persona_persona_key.
+  measure "doubled_personas" {
+    label = "Doubled Personas"
+    type = "integer"
+    expr = "dm_persona.simple_persona_count * 2"
+  }
+
+  relationship "to_persona" {
+    label = "Persona"
+    type = "many_to_one"
+    expr = "dm_header.persona_key = dm_persona.persona_key"
+  }
+}
+
+entity "dm_detail" {
+  table_name = "fact_sales_detail"
+  primary_key = ["sales_detail_key"]
+  label = "Multi-entity Detail"
+
+  dimension "sales_detail_key" {
+    type = "integer"
+    expr = "sales_detail_key"
+  }
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  measure "simple_detail_qty" {
+    label = "Simple Detail Qty"
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "unit_quantity"
+  }
+
+  // 3-entity chain: derived on X referencing derived on Y, which
+  // itself references simple on Z. The resolver must walk
+  //   dm_detail → dm_header → dm_persona
+  // expanding the inner `dm_persona.simple_persona_count` to a
+  // pass-through column on dm_detail's SubqueryAlias.
+  //
+  // At dm_detail grain, the local quantity remains at detail grain while
+  // persona_count is restored to the four referenced persona primary keys:
+  //   simple_detail_qty       = SUM(unit_quantity) = 20
+  //   simple_persona_count    = COUNT(persona_key) = 4
+  //   doubled_personas        = 4 * 2              = 8
+  //   chain_total             = 20 + 8             = 28
+  // Use addition (not subtraction) so the value is non-zero and
+  // distinguishable from a degenerate 0.
+  measure "chain_total" {
+    label = "Chain Total"
+    type = "integer"
+    expr = "simple_detail_qty + dm_header.doubled_personas"
+  }
+
+  // Same-field dedup scenario (Task 4.4 regression).
+  // Both `double_headers` and `triple_headers` reference the
+  // identical (target_entity, target_field) pair
+  // (dm_header, simple_header_count). The pass-through registry
+  // must produce a single __ce_dm_header_sales_header_key alias.
+  // Before the dedup fix, this raised a DataFusion planning error:
+  //   "Projections require unique expression names ...
+  //    __ce_dm_header_sales_header_key".
+  //
+  // At dm_detail grain, header count is restored to the five referenced
+  // header primary keys.
+  //   double_headers = 5 * 2 = 10
+  //   triple_headers = 5 * 3 = 15
+  measure "double_headers" {
+    label = "Double Headers"
+    type = "integer"
+    expr = "dm_header.simple_header_count * 2"
+  }
+
+  measure "triple_headers" {
+    label = "Triple Headers"
+    type = "integer"
+    expr = "dm_header.simple_header_count * 3"
+  }
+
+  // Custom-aggregation cross-entity ref. Without the fix at
+  // entity_generation_rule.rs:1064, this errors with
+  //   "Failed to create aggregate for Custom"
+  // because the simple-measure pass-through path includes Custom,
+  // which build_standard_aggregate cannot synthesize.
+  // Path: dm_detail → dm_header → dm_persona (transitive, branch 3).
+  // Expected at dm_detail grain: "CUST001" (lexicographic min of all
+  // persona_keys joined from the 10 detail rows; CUST001 is referenced
+  // from headers 1 and 4, which cover detail rows 1, 2, 7, 8).
+  measure "echo_min_persona" {
+    label = "Echo Min Persona via dm_persona"
+    type = "text"
+    expr = "dm_persona.min_persona_lex"
+  }
+
+  relationship "to_header" {
+    label = "Header"
+    type = "many_to_one"
+    expr = "dm_detail.sales_header_key = dm_header.sales_header_key"
+  }
+}

@@ -44,6 +44,7 @@ semantic layer.
 cd coginiti
 cargo test --locked
 cargo build --release --locked   # target/release/ossie-coginiti
+cargo deny check                 # licenses and advisories, see deny.toml
 ```
 
 ## Usage

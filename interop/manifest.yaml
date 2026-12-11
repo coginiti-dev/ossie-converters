@@ -36,6 +36,9 @@ converters:
   celonis:
     cwd: celonis
     skip: First-pass Celonis JSON conversion preserves native PQL metrics but cannot translate the canonical SQL metrics to PQL required by the full pairwise matrix. Basic dataset and join conversion is tested in celonis/tests.
+  coginiti:
+    cwd: coginiti
+    skip: The runner prepares uv and Maven converters only, and ossie-coginiti is a Rust CLI. Its interop tests import the examples of the ossie submodule in converter-coginiti-ci.
   bigquery:
     cwd: bigquery
     toolchain: uv

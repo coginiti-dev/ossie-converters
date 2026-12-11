@@ -1,0 +1,90 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+name: Converters Coginiti CI
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - 'coginiti/**'
+      # `ossie` is the apache/ossie submodule: the build embeds its JSON Schema
+      # and the tests read its examples, so a pin move can fail this converter.
+      - 'ossie'
+      - '.github/workflows/converter-coginiti-ci.yml'
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - 'coginiti/**'
+      # `ossie` is the apache/ossie submodule: the build embeds its JSON Schema
+      # and the tests read its examples, so a pin move can fail this converter.
+      - 'ossie'
+      - '.github/workflows/converter-coginiti-ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+
+      # rust-toolchain.toml pins the version and its components; the runner's
+      # rustup installs them.
+      - name: Set up Rust
+        working-directory: coginiti
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      - name: Lint
+        working-directory: coginiti
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny@0.22.3
+
+      # The ASF license policy and the RustSec advisories, as deny.toml sets them.
+      - name: Check dependencies
+        working-directory: coginiti
+        run: cargo deny --locked check
+
+      - name: Unit Tests
+        working-directory: coginiti
+        run: |
+          cargo test --locked
+
+      - name: Smoke-test the release binary
+        working-directory: coginiti
+        run: |
+          cargo build --release --locked
+          target/release/ossie-coginiti export -i ../ossie/examples/tpcds_semantic_model.yaml \
+            -o "$RUNNER_TEMP/tpcds-layer" --platform postgres
+          target/release/ossie-coginiti import -i "$RUNNER_TEMP/tpcds-layer" \
+            -o "$RUNNER_TEMP/tpcds.yaml" --platform postgres
+          test -s "$RUNNER_TEMP/tpcds.yaml"

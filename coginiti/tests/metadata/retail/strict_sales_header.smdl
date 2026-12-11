@@ -1,0 +1,60 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Sales header entity with IS NOT NULL in a relationship expression.
+// Tests that the expr parser handles IS NOT NULL in join conditions (c13af06).
+//
+// The conjunct does not make the join inner. It lands in the ON clause of a
+// LEFT JOIN, where it can only be false for a row that already found no
+// partner. Whether a source row survives a condition in a relationship
+// expression is pinned by the Coginiti semantic layer's join tests.
+
+entity "strict_sales_header" {
+  table_name = "fact_sales_header"
+  label = "Strict Sales Header"
+  description = "Sales header whose persona relationship carries an IS NOT NULL conjunct; the conjunct does not restrict which rows come back"
+
+  dimension "sales_header_key" {
+    label = "Sales Header Key"
+    type = "number"
+    expr = "sales_header_key"
+  }
+
+  dimension "persona_key" {
+    label = "Persona Key"
+    type = "text"
+    expr = "persona_key"
+  }
+
+  dimension "customer_name" {
+    label = "Customer Name"
+    type = "text"
+    expr = "dim_persona.first_name"
+  }
+
+  measure "order_count" {
+    type = "integer"
+    aggregation_type = "count"
+    expr = "sales_header_key"
+  }
+
+  relationship "persona" {
+    label = "Persona (Strict)"
+    type = "many_to_one"
+    expr = "strict_sales_header.persona_key = dim_persona.persona_key AND dim_persona.persona_key IS NOT NULL"
+  }
+}

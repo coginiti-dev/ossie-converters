@@ -1,0 +1,413 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Entities demonstrating circular relationship handling
+// Scenario: Employee belongs to Department, Department has a Manager (who is an Employee)
+// This creates: Employee → Department → Employee (circular)
+
+entity "employee" {
+    table_name = "dim_employee"
+    label = "Employee Dimension"
+
+    dimension "employee_id" {
+        label = "Employee ID"
+        type = "text"
+        description = "Primary key for employee"
+        expr = "employee_id"
+    }
+
+    dimension "employee_name" {
+        label = "Employee Name"
+        type = "text"
+        description = "Employee full name"
+        expr = "employee_name"
+    }
+
+    dimension "department_id" {
+        label = "Department ID"
+        type = "text"
+        description = "Foreign key to department"
+        expr = "department_id"
+    }
+
+    dimension "job_title" {
+        label = "Job Title"
+        type = "text"
+        description = "Employee job title"
+        expr = "job_title"
+    }
+
+    relationship "department" {
+        label = "Department"
+        type = "many_to_one"
+        expr = "employee.department_id = department.department_id"
+    }
+
+    measure "employee_count" {
+        label = "Employee Count"
+        type = "number"
+        aggregation_type = "count"
+        description = "Count of employees"
+        expr = "1"
+    }
+}
+
+entity "manager" {
+    table_name = "dim_employee"
+    label = "Manager Dimension"
+
+    dimension "employee_id" {
+        label = "Employee ID"
+        type = "text"
+        description = "Primary key for employee"
+        expr = "employee_id"
+    }
+
+    dimension "employee_name" {
+        label = "Employee Name"
+        type = "text"
+        description = "Employee full name"
+        expr = "employee_name"
+    }
+
+    dimension "department_id" {
+        label = "Department ID"
+        type = "text"
+        description = "Foreign key to department"
+        expr = "department_id"
+    }
+
+    dimension "job_title" {
+        label = "Job Title"
+        type = "text"
+        description = "Employee job title"
+        expr = "job_title"
+    }
+
+    measure "employee_count" {
+        label = "Employee Count"
+        type = "number"
+        aggregation_type = "count"
+        description = "Count of employees"
+        expr = "1"
+    }
+}
+
+entity "department" {
+    table_name = "dim_department"
+    label = "Department Dimension"
+
+    dimension "department_id" {
+        label = "Department ID"
+        type = "text"
+        description = "Primary key for department"
+        expr = "department_id"
+    }
+
+    dimension "department_name" {
+        label = "Department Name"
+        type = "text"
+        description = "Department name"
+        expr = "department_name"
+    }
+
+    dimension "manager_employee_id" {
+        label = "Manager Employee ID"
+        type = "text"
+        description = "Foreign key to employee (creates circular reference)"
+        expr = "manager_employee_id"
+    }
+
+    dimension "budget" {
+        label = "Budget"
+        type = "number"
+        description = "Department budget"
+        expr = "budget"
+    }
+
+    relationship "manager" {
+        label = "Manager"
+        type = "many_to_one"
+        expr = "department.manager_employee_id = manager.employee_id"
+    }
+
+    measure "department_count" {
+        label = "Department Count"
+        type = "number"
+        aggregation_type = "count"
+        description = "Count of departments"
+        expr = "1"
+    }
+
+    measure "total_budget" {
+        label = "Total Budget"
+        type = "number"
+        aggregation_type = "sum"
+        description = "Sum of department budgets"
+        expr = "budget"
+    }
+}
+
+// Multiple Path Scenario: Order → Customer → Product AND Order → Product (direct)
+// This creates ambiguous join paths between Order and Product:
+// Path 1 (direct): Order → Product
+// Path 2 (indirect): Order → Customer → Product
+
+entity "order" {
+    query = <<-EOF
+        SELECT
+            'ORD001' AS order_id,
+            'CUST001' AS customer_id,
+            'PROD001' AS product_id,
+            2 AS quantity,
+            39.98 AS total_amount
+        UNION ALL
+        SELECT
+            'ORD002',
+            'CUST002',
+            'PROD002',
+            1,
+            29.99
+        UNION ALL
+        SELECT
+            'ORD003',
+            'CUST001',
+            'PROD003',
+            3,
+            149.97
+        UNION ALL
+        SELECT
+            'ORD004',
+            'CUST003',
+            'PROD001',
+            1,
+            19.99
+        UNION ALL
+        SELECT
+            'ORD005',
+            'CUST002',
+            'PROD004',
+            2,
+            79.98
+    EOF
+
+    dimension "order_id" {
+        label = "Order ID"
+        type = "text"
+        description = "Primary key for order"
+        expr = "order_id"
+    }
+
+    dimension "customer_id" {
+        label = "Customer ID"
+        type = "text"
+        description = "Foreign key to customer (Entity B)"
+        expr = "customer_id"
+    }
+
+    dimension "product_id" {
+        label = "Product ID"
+        type = "text"
+        description = "Foreign key to product (Entity C) - creates direct path"
+        expr = "product_id"
+    }
+
+    dimension "quantity" {
+        label = "Quantity"
+        type = "number"
+        description = "Order quantity"
+        expr = "quantity"
+    }
+
+    dimension "total_amount" {
+        label = "Total Amount"
+        type = "number"
+        description = "Total order amount"
+        expr = "total_amount"
+    }
+
+    // Path 1: Order → Customer
+    relationship "customer" {
+        label = "Customer"
+        type = "many_to_one"
+        expr = "order.customer_id = customer.customer_id"
+    }
+
+    // Path 2: Order → Product (direct path)
+    relationship "product" {
+        label = "Product"
+        type = "many_to_one"
+        expr = "order.product_id = product.product_id"
+    }
+
+    measure "order_count" {
+        label = "Order Count"
+        type = "number"
+        aggregation_type = "count"
+        description = "Count of orders"
+        expr = "1"
+    }
+
+    measure "total_revenue" {
+        label = "Total Revenue"
+        type = "number"
+        aggregation_type = "sum"
+        description = "Sum of order amounts"
+        expr = "total_amount"
+    }
+}
+
+entity "customer" {
+    query = <<-EOF
+        SELECT
+            'CUST001' AS customer_id,
+            'Acme Corp' AS customer_name,
+            'PROD003' AS preferred_product_id,
+            'Premium' AS tier
+        UNION ALL
+        SELECT
+            'CUST002',
+            'Global Industries',
+            'PROD002',
+            'Standard'
+        UNION ALL
+        SELECT
+            'CUST003',
+            'Tech Solutions',
+            'PROD001',
+            'Premium'
+        UNION ALL
+        SELECT
+            'CUST004',
+            'Startup Inc',
+            NULL,
+            'Basic'
+    EOF
+
+    dimension "customer_id" {
+        label = "Customer ID"
+        type = "text"
+        description = "Primary key for customer"
+        expr = "customer_id"
+    }
+
+    dimension "customer_name" {
+        label = "Customer Name"
+        type = "text"
+        description = "Customer name"
+        expr = "customer_name"
+    }
+
+    dimension "preferred_product_id" {
+        label = "Preferred Product ID"
+        type = "text"
+        description = "Foreign key to product (Entity C) - creates indirect path"
+        expr = "preferred_product_id"
+    }
+
+    dimension "tier" {
+        label = "Customer Tier"
+        type = "text"
+        description = "Customer tier level"
+        expr = "tier"
+    }
+
+    // Path: Customer → Product (creates indirect path Order → Customer → Product)
+    relationship "preferred_product" {
+        label = "Preferred Product"
+        type = "many_to_one"
+        expr = "customer.preferred_product_id = product.product_id"
+    }
+
+    measure "customer_count" {
+        label = "Customer Count"
+        type = "number"
+        aggregation_type = "count"
+        description = "Count of customers"
+        expr = "1"
+    }
+}
+
+entity "product" {
+    query = <<-EOF
+        SELECT
+            'PROD001' AS product_id,
+            'Widget A' AS product_name,
+            'Widgets' AS category,
+            19.99 AS unit_price
+        UNION ALL
+        SELECT
+            'PROD002',
+            'Widget B',
+            'Widgets',
+            29.99
+        UNION ALL
+        SELECT
+            'PROD003',
+            'Gadget X',
+            'Gadgets',
+            49.99
+        UNION ALL
+        SELECT
+            'PROD004',
+            'Gadget Y',
+            'Gadgets',
+            39.99
+        UNION ALL
+        SELECT
+            'PROD005',
+            'Tool Z',
+            'Tools',
+            15.99
+    EOF
+
+    dimension "product_id" {
+        label = "Product ID"
+        type = "text"
+        description = "Primary key for product"
+        expr = "product_id"
+    }
+
+    dimension "product_name" {
+        label = "Product Name"
+        type = "text"
+        description = "Product name"
+        expr = "product_name"
+    }
+
+    dimension "category" {
+        label = "Category"
+        type = "text"
+        description = "Product category"
+        expr = "category"
+    }
+
+    dimension "unit_price" {
+        label = "Unit Price"
+        type = "number"
+        description = "Product unit price"
+        expr = "unit_price"
+    }
+
+    measure "product_count" {
+        label = "Product Count"
+        type = "number"
+        aggregation_type = "count"
+        description = "Count of products"
+        expr = "1"
+    }
+}

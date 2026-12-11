@@ -1,0 +1,124 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+entity "complex_sales_detail" {
+  table_name = "fact_sales_detail"
+  primary_key = ["sales_detail_key"]
+  label = "Sales Detail"
+  description = "Sales transaction line items"
+
+  dimension "sales_detail_key" {
+    label = "Sales Detail Key"
+    type = "number"
+    description = "Primary key for sales detail"
+    expr = "sales_detail_key"
+  }
+
+  dimension "sales_header_key" {
+    label = "Sales Header Key"
+    type = "number"
+    description = "Foreign key to sales header"
+    expr = "sales_header_key"
+  }
+
+  dimension "product_key" {
+    label = "Product Key"
+    type = "number"
+    description = "Foreign key to product"
+    expr = "product_key"
+  }
+
+  dimension "original_unit_quantity" {
+    label = "Original Unit Quantity of Source Table"
+    type = "number"
+    expr = "unit_quantity"
+  }
+
+  measure "unit_quantity" {
+    label = "Unit Quantity"
+    type = "number"
+    aggregation_type = "sum"
+    description = "Total quantity of units sold"
+    expr = "unit_quantity"
+  }
+
+  measure "unit_price_amount" {
+    label = "Unit Price Amount"
+    type = "number"
+    aggregation_type = "sum"
+    description = "Total price amount for units"
+    expr = "unit_price_amount"
+  }
+
+  relationship "header" {
+    label = "Sales Header"
+    type = "many_to_one"
+    expr = "complex_sales_detail.sales_header_key = sales_header.sales_header_key"
+  }
+}
+
+entity "product_sales_to_dim_rel" {
+  table_name = "dim_offering_item"
+  label = "Product Dimension"
+  description = "Product dimension containing offering item information"
+
+  dimension "product_key" {
+    label = "Product Key"
+    type = "text"
+    expr = "offering_item_key"
+    description = "Primary key for product"
+  }
+
+  dimension "product_name" {
+    label = "Product Name"
+    type = "text"
+    expr = "item_name"
+    description = "Product name"
+  }
+
+  relationship "product" {
+    label = "Product"
+    type = "many_to_one"
+    expr = "complex_sales_detail.product_key = product_sales_to_dim_rel.product_key AND complex_sales_detail.original_unit_quantity > 2"
+  }
+}
+
+entity "product_dim_to_sales_rel" {
+  table_name = "dim_offering_item"
+  label = "Product Dimension"
+  description = "Product dimension containing offering item information"
+
+  dimension "product_key" {
+    label = "Product Key"
+    type = "text"
+    expr = "offering_item_key"
+    description = "Primary key for product"
+  }
+
+  dimension "product_name" {
+    label = "Product Name"
+    type = "text"
+    expr = "item_name"
+    description = "Product name"
+  }
+
+  relationship "product" {
+    label = "Product"
+    type = "many_to_one"
+    expr = "product_dim_to_sales_rel.product_key = complex_sales_detail.product_key AND complex_sales_detail.original_unit_quantity > 2"
+  }
+}

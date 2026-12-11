@@ -1,0 +1,96 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+entity "aggregate_functions" {
+    query = <<-EOF
+        SELECT 1 AS id, 10 AS value, 'A' AS category
+        UNION ALL SELECT 2, 20, 'B'
+        UNION ALL SELECT 3, 30, 'A'
+        UNION ALL SELECT 4, 40, 'C'
+        UNION ALL SELECT 5, 20, 'B'
+    EOF
+
+    dimension "id" {
+        label = "ID"
+        type = "number"
+        description = "Row identifier"
+        expr = "id"
+    }
+
+    dimension "category" {
+        label = "Category"
+        type = "text"
+        description = "Category grouping"
+        expr = "category"
+    }
+
+    measure "value_sum" {
+        label = "Value Sum"
+        type = "number"
+        aggregation_type = "sum"
+        description = "Sum of values"
+        expr = "value"
+    }
+
+    measure "value_avg" {
+        label = "Value Average"
+        type = "number"
+        aggregation_type = "avg"
+        description = "Average of values"
+        expr = "value"
+    }
+
+    measure "value_min" {
+        label = "Value Minimum"
+        type = "number"
+        aggregation_type = "min"
+        description = "Minimum value"
+        expr = "value"
+    }
+
+    measure "value_max" {
+        label = "Value Maximum"
+        type = "number"
+        aggregation_type = "max"
+        description = "Maximum value"
+        expr = "value"
+    }
+
+    measure "value_median" {
+        label = "Value Median"
+        type = "number"
+        aggregation_type = "median"
+        description = "Median of values"
+        expr = "value"
+    }
+
+    measure "category_count_distinct" {
+        label = "Distinct Category Count"
+        type = "number"
+        aggregation_type = "count_distinct"
+        description = "Count of distinct categories"
+        expr = "category"
+    }
+
+    measure "value_count" {
+        label = "Value Count"
+        type = "number"
+        aggregation_type = "count"
+        description = "Count of value rows"
+        expr = "value"
+    }
+}

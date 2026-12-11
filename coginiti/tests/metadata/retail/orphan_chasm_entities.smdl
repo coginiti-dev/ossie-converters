@@ -1,0 +1,219 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Isolated chasm fixture for the orphan-side symmetry tests (scenarios 74-80) in
+// tests/sql/measure_fanout.slt. Fully self-contained -- it owns three dedicated
+// physical tables (orphan_dim, orphan_sales, orphan_returns), so it adds NO blast
+// radius to the shared retail product fixtures (dim_offering_item / fact_*).
+//
+// Shape mirrors the real chasm (sales_detail -> dim_product <- returns_detail):
+//
+//     orphan_sales  ->  orphan_dim  <-  orphan_returns
+//
+// Fixture data (tests/data/retail/orphan_*.csv):
+//   P1 Alpha (Core)     : sales (10, 5) AND returns (2, 3)  -> both facts; fan-out deduped
+//   P2 Beta  (Core)     : sales (7),     no returns          -> sales-only orphan
+//   P3 Gamma (Extended) : no sales,      returns (4)          -> returns-only orphan
+//   P4 Delta (Extended) : sales (2),     returns (1)          -> both facts, single row each
+//
+// category groups: Core = {Alpha, Beta}, Extended = {Gamma, Delta}. Used for the
+// coarser-than-dimension chasm roll-up (scenario 77).
+//
+// nullable_amount columns carry NULLs (Alpha sale 2, Delta sale; Alpha return 2,
+// Delta return) to exercise null-skipping SUM/AVG under dedup (scenario 79).
+//
+// Cube/Looker parity requires BOTH orphan sides to survive the per-fact join-back.
+
+entity "orphan_dim" {
+  table_name  = "orphan_dim"
+  primary_key = ["product_key"]
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  dimension "product_name" {
+    type = "text"
+    expr = "product_name"
+  }
+
+  dimension "category" {
+    type = "text"
+    expr = "category"
+  }
+
+  // Bridge edge so root inference can build the three-way chasm path
+  // orphan_sales -> orphan_dim -> orphan_returns (mirrors dim_product -> returns_detail).
+  relationship "returns" {
+    type = "one_to_many"
+    expr = "orphan_dim.product_key = orphan_returns.product_key"
+  }
+}
+
+entity "orphan_sales" {
+  table_name  = "orphan_sales"
+  primary_key = ["sale_key"]
+
+  dimension "sale_key" {
+    type = "integer"
+    expr = "sale_key"
+  }
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  dimension "sales_rep" {
+    type = "text"
+    expr = "sales_rep"
+  }
+
+  measure "qty_sum" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "qty"
+  }
+
+  measure "sale_count" {
+    type = "number"
+    aggregation_type = "count"
+    expr = "sale_key"
+  }
+
+  measure "sales_qty_avg" {
+    type = "number"
+    aggregation_type = "avg"
+    expr = "qty"
+  }
+
+  measure "sales_nullable_amount_sum" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "nullable_amount"
+  }
+
+  measure "sales_nullable_amount_avg" {
+    type = "number"
+    aggregation_type = "avg"
+    expr = "nullable_amount"
+  }
+
+  measure "sales_rep_distinct_count" {
+    type = "number"
+    aggregation_type = "count_distinct"
+    expr = "sales_rep"
+  }
+
+  measure "sales_qty_min" {
+    type = "integer"
+    aggregation_type = "min"
+    expr = "qty"
+  }
+
+  measure "sales_qty_max" {
+    type = "integer"
+    aggregation_type = "max"
+    expr = "qty"
+  }
+
+  relationship "product" {
+    type = "many_to_one"
+    expr = "orphan_sales.product_key = orphan_dim.product_key"
+  }
+}
+
+entity "orphan_returns" {
+  table_name  = "orphan_returns"
+  primary_key = ["return_key"]
+
+  dimension "return_key" {
+    type = "integer"
+    expr = "return_key"
+  }
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  dimension "reason" {
+    type = "text"
+    expr = "reason"
+  }
+
+  measure "qty_sum" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "qty"
+  }
+
+  measure "return_count" {
+    type = "number"
+    aggregation_type = "count"
+    expr = "return_key"
+  }
+
+  measure "return_qty_avg" {
+    type = "number"
+    aggregation_type = "avg"
+    expr = "qty"
+  }
+
+  measure "defective_qty_sum" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "qty"
+    filter = "reason = 'defective'"
+  }
+
+  measure "returns_nullable_amount_sum" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "nullable_amount"
+  }
+
+  measure "returns_nullable_amount_avg" {
+    type = "number"
+    aggregation_type = "avg"
+    expr = "nullable_amount"
+  }
+
+  measure "return_reason_distinct_count" {
+    type = "number"
+    aggregation_type = "count_distinct"
+    expr = "reason"
+  }
+
+  measure "return_qty_min" {
+    type = "integer"
+    aggregation_type = "min"
+    expr = "qty"
+  }
+
+  measure "return_qty_max" {
+    type = "integer"
+    aggregation_type = "max"
+    expr = "qty"
+  }
+
+  relationship "product" {
+    type = "many_to_one"
+    expr = "orphan_returns.product_key = orphan_dim.product_key"
+  }
+}

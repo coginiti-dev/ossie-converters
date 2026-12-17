@@ -23,15 +23,19 @@
 //! reported through diagnostics — never discarded silently. Everything
 //! smdl-only that survives rides in the `COGINITI` non-portable extension.
 
-use crate::metadata::ossie::extensions::{CoginitiExtension, CslRef, PolicyBlock, COGINITI_VENDOR};
+use crate::metadata::ossie::extensions::{
+    CoginitiExtension, CslRef, CumulativeRef, NonAdditiveRef, PolicyBlock, COGINITI_VENDOR,
+};
 use crate::metadata::ossie::model::{
     AiContext, Cardinality, Dataset, DialectExpression, Expression, Field, Metric, NonportableExtension, OssieDataType,
-    OssieDialect, OssieDocument, Relationship as OssieRelationship, SemanticModel, StructuredAiContext,
+    OssieDialect, OssieDocument, Relationship as OssieRelationship, SemanticModel, Source, StructuredAiContext,
+    StructuredSource,
 };
 use crate::metadata::ossie::schema;
 use crate::metadata::ossie::{codes, Diagnostic, Severity};
 use crate::metadata::{
-    AggregationType, CslResolution, DataType, DomainSource, Entity, EntitySource, Measure, Metadata,
+    AggregationType, CslResolution, CumulativeFrame, CumulativeMeasure, CumulativeUnit, DataType, DomainSource, Entity,
+    EntitySource, Measure, MeasureKind, Metadata,
 };
 use crate::parsing_common::sql_expression::parse_expression;
 use crate::sqlparser::ast as SqlAst;
@@ -221,8 +225,8 @@ fn export_model(
         .collect();
     declared.report(diagnostics);
 
-    // The source is one dotted string, so `public` + `orders.v2` is written
-    // `public.orders.v2` and read back as schema `orders`, table `v2`. Compare
+    // `table_source` writes the structured form where the dotted string would
+    // rebind; the cases where it keeps the string are warned about here. Compare
     // the round trip against the binding, not merely against being a table.
     for dataset in &datasets {
         let Some(EntitySource::Table {
@@ -236,7 +240,7 @@ fn export_model(
             continue;
         };
         use crate::metadata::ossie::import::SourceKind;
-        let round_trip = crate::metadata::ossie::import::classify_source(&dataset.source);
+        let round_trip = crate::metadata::ossie::import::source_kind(&dataset.source);
         let reason = match &round_trip {
             SourceKind::Table {
                 database: None,
@@ -279,6 +283,7 @@ fn export_model(
                 dataset.name, dataset.source
             ),
             SourceKind::Empty => format!("dataset '{}' has an empty source and will fail re-import", dataset.name),
+            SourceKind::TooManyParts(_) => unreachable!("export writes at most a schema and a table"),
         };
         diagnostics
             .push(Diagnostic::new(Severity::Warning, codes::SOURCE_NOT_IMPORTABLE, reason).with_dataset(&dataset.name));
@@ -602,11 +607,11 @@ fn export_dataset(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Dataset {
     let (source, csl_ref) = match &entity.source {
-        Some(EntitySource::Query(sql)) => (sql.clone(), None),
+        Some(EntitySource::Query(sql)) => (Source::Text(sql.clone()), None),
         Some(EntitySource::Table {
             schema_name,
             table_name,
-        }) => (physical_source(schema_name.as_deref(), table_name), None),
+        }) => (table_source(schema_name.as_deref(), table_name), None),
         Some(EntitySource::CslBlock {
             package,
             block,
@@ -616,7 +621,7 @@ fn export_dataset(
                     table_name,
                 }),
         }) => (
-            physical_source(schema_name.as_deref(), table_name),
+            table_source(schema_name.as_deref(), table_name),
             Some(CslRef {
                 package: package.clone(),
                 block: block.clone(),
@@ -871,6 +876,39 @@ fn export_metrics(
                     );
                 }
 
+                if let MeasureKind::Cumulative(cumulative) = &measure.kind {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            Severity::Warning,
+                            codes::MEASURE_APPROXIMATED,
+                            format!(
+                                "measure '{}.{}' was exported as a window over its base measure; the numbers are \
+                             exact only for a consumer that groups by '{}' alone (the cumulative definition is \
+                             preserved in the COGINITI extension)",
+                                entity.name, measure.name, cumulative.time_dimension
+                            ),
+                        )
+                        .with_dataset(&entity.name)
+                        .with_item(&measure.name),
+                    );
+                }
+                if let MeasureKind::NonAdditive(non_additive) = &measure.kind {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            Severity::Warning,
+                            codes::MEASURE_APPROXIMATED,
+                            format!(
+                                "measure '{}.{}' was exported as its plain aggregate, which adds up every '{}'; the \
+                             numbers are exact only for a consumer that groups by '{}' (the non_additive block is \
+                             preserved in the COGINITI extension)",
+                                entity.name, measure.name, non_additive.dimension, non_additive.dimension
+                            ),
+                        )
+                        .with_dataset(&entity.name)
+                        .with_item(&measure.name),
+                    );
+                }
+
                 let (name, original_name) = match model_scoped {
                     false => declared.claim_metric(entity, &measure.name),
                     true => declared.claim_model_metric(&measure.name, &entity.name),
@@ -896,7 +934,10 @@ fn export_metrics(
 
                 let metric = Metric {
                     name,
-                    expression: writer.expression(&exported.sql),
+                    expression: match measure.is_cumulative() {
+                        true => writer.generic_expression(&exported.sql),
+                        false => writer.expression(&exported.sql),
+                    },
                     description: measure.description.clone(),
                     datatype: Some(ossie_datatype(measure.data_type)),
                     ai_context: synonyms_context(&measure.synonyms),
@@ -906,6 +947,8 @@ fn export_metrics(
                         filter: measure.filter.clone(),
                         measure_expr: measure.filter.is_some().then(|| measure.expr.clone()),
                         derived_expr: measure.is_derived().then(|| measure.expr.clone()),
+                        cumulative: cumulative_ref(measure),
+                        non_additive: non_additive_ref(measure),
                         // a dataset-scoped metric is anchored by where it sits
                         entity: model_scoped.then(|| entity.name.clone()),
                         label: measure.label.clone(),
@@ -924,9 +967,18 @@ fn export_metrics(
 }
 
 /// Whether a plain measure's expression or filter names another entity's
-/// column, which only a model-scoped metric can reference.
+/// column, which only a model-scoped metric can reference. A cumulative
+/// measure reaches what its base measure does.
 fn reaches_another_entity(entity: &Entity, measure: &Measure, dialect: &dyn Dialect) -> bool {
     use crate::sqlparser::ast::visit_expressions;
+    let measure = match &measure.kind {
+        MeasureKind::Cumulative(cumulative) => entity
+            .measures
+            .iter()
+            .find(|base| base.name == cumulative.base)
+            .unwrap_or(measure),
+        _ => measure,
+    };
     [Some(&measure.expr), measure.filter.as_ref()]
         .into_iter()
         .flatten()
@@ -1187,8 +1239,8 @@ struct ExportedExpression {
 }
 
 /// Build the Ossie SQL for a measure: the aggregate call of a plain measure,
-/// or the standalone expansion of a derived one. `Err` carries the exclusion
-/// reason for the diagnostic.
+/// the standalone expansion of a derived one, or the window of a cumulative
+/// one. `Err` carries the exclusion reason for the diagnostic.
 fn export_expression(
     exportable: &[&Entity],
     entity: &Entity,
@@ -1206,6 +1258,14 @@ fn export_expression(
         false => Scope::Dataset,
         true => Scope::Model(declared, exportable),
     };
+    if let MeasureKind::Cumulative(cumulative) = &measure.kind {
+        return cumulative_expression(entity, cumulative, splicer, &mut scope)
+            .map(|sql| ExportedExpression {
+                sql,
+                approximated: false,
+            })
+            .map_err(|detail| format!("measure '{}.{}' was excluded: {}", entity.name, measure.name, detail));
+    }
     match metric_expression(entity, measure, splicer, &mut scope) {
         Ok(Some(sql)) => Ok(ExportedExpression {
             sql,
@@ -1220,6 +1280,100 @@ fn export_expression(
             entity.name, measure.name, detail
         )),
     }
+}
+
+/// The window a cumulative measure runs over its base measure's aggregate, as
+/// the engine plans it. The engine also partitions by the query's other GROUP BY keys,
+/// which one expression cannot say. The text is generic SQL: `DATE_TRUNC`
+/// starts each period, and an `INTERVAL` of days, months or years sizes a
+/// rolling frame.
+fn cumulative_expression(
+    entity: &Entity,
+    cumulative: &CumulativeMeasure,
+    splicer: &Splicer<'_>,
+    scope: &mut Scope<'_, '_>,
+) -> Result<String, String> {
+    let base = entity
+        .measures
+        .iter()
+        .find(|measure| measure.name == cumulative.base)
+        .ok_or_else(|| format!("its base measure '{}' is not a measure of the entity", cumulative.base))?;
+    let base_sql = match metric_expression(entity, base, splicer, scope) {
+        Ok(Some(sql)) => sql,
+        Ok(None) => return Err(format!("its base measure '{}' has no Ossie form", base.name)),
+        Err(detail) => return Err(format!("its base measure '{}' was excluded: {detail}", base.name)),
+    };
+    let time = entity
+        .dimensions
+        .iter()
+        .find(|dimension| dimension.name == cumulative.time_dimension)
+        .ok_or_else(|| {
+            format!(
+                "its time dimension '{}' is not a dimension of the entity",
+                cumulative.time_dimension
+            )
+        })?;
+    let time_sql = match scope {
+        Scope::Dataset => qualifier(&time.name).to_string(),
+        Scope::Model(..) => format!("{}.{}", qualifier(&entity.name), qualifier(&time.name)),
+    };
+    let window = match cumulative.frame {
+        CumulativeFrame::Rolling { count, unit } => format!(
+            "ORDER BY {time_sql} RANGE BETWEEN {} PRECEDING AND CURRENT ROW",
+            interval_sql(count, unit)
+        ),
+        CumulativeFrame::ToDate(grain) => {
+            let partition = grain
+                .date_trunc_unit()
+                .map(|unit| format!("PARTITION BY DATE_TRUNC('{unit}', {time_sql}) "))
+                .unwrap_or_default();
+            format!("{partition}ORDER BY {time_sql} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")
+        }
+    };
+    Ok(format!("SUM({base_sql}) OVER ({window})"))
+}
+
+/// A rolling frame's size as an SQL interval. SQL has no week or quarter
+/// interval field, so a week is written as 7 days and a quarter as 3 months.
+fn interval_sql(count: u32, unit: CumulativeUnit) -> String {
+    let count = u64::from(count);
+    let (amount, field) = match unit {
+        CumulativeUnit::Day => (count, "DAY"),
+        CumulativeUnit::Week => (count * 7, "DAY"),
+        CumulativeUnit::Month => (count, "MONTH"),
+        CumulativeUnit::Quarter => (count * 3, "MONTH"),
+        CumulativeUnit::Year => (count, "YEAR"),
+    };
+    format!("INTERVAL '{amount}' {field}")
+}
+
+/// The smdl fields of a cumulative measure for the COGINITI extension.
+fn cumulative_ref(measure: &Measure) -> Option<CumulativeRef> {
+    let MeasureKind::Cumulative(cumulative) = &measure.kind else {
+        return None;
+    };
+    let (window, grain_to_date) = match cumulative.frame {
+        CumulativeFrame::Rolling { count, unit } => (Some(unit.window(count)), None),
+        CumulativeFrame::ToDate(grain) => (None, Some(grain.as_str().to_string())),
+    };
+    Some(CumulativeRef {
+        base: cumulative.base.clone(),
+        window,
+        grain_to_date,
+        time_dimension: cumulative.time_dimension.clone(),
+    })
+}
+
+/// The `non_additive` block of a measure for the COGINITI extension.
+fn non_additive_ref(measure: &Measure) -> Option<NonAdditiveRef> {
+    let MeasureKind::NonAdditive(non_additive) = &measure.kind else {
+        return None;
+    };
+    Some(NonAdditiveRef {
+        dimension: non_additive.dimension.clone(),
+        window_choice: non_additive.window_choice.as_str().to_string(),
+        window_groupings: non_additive.window_groupings.clone(),
+    })
 }
 
 /// Expand a derived measure into standalone aggregate SQL: each measure
@@ -1370,6 +1524,24 @@ fn leaf_sql(
             approximated: inner.approximated,
         });
     }
+    if leaf.is_cumulative() {
+        return Err(through(
+            chain,
+            format!(
+                "it references cumulative measure '{}.{}', which a derived measure cannot use",
+                owner.name, leaf.name
+            ),
+        ));
+    }
+    if let MeasureKind::NonAdditive(non_additive) = &leaf.kind {
+        return Err(through(
+            chain,
+            format!(
+                "it references non-additive measure '{}.{}', whose plain aggregate would add up every '{}'",
+                owner.name, leaf.name, non_additive.dimension
+            ),
+        ));
+    }
     match metric_expression(owner, leaf, splicer, &mut Scope::Model(declared, exportable)) {
         Ok(Some(sql)) => Ok(ExportedExpression {
             sql,
@@ -1402,16 +1574,19 @@ fn metric_expression(
     scope: &mut Scope<'_, '_>,
 ) -> Result<Option<String>, String> {
     let dialect = splicer.dialect;
-    let aggregate = match &measure.aggregation_type {
-        None => return Ok(None),
-        Some(AggregationType::Sum) => "SUM",
-        Some(AggregationType::Count) => "COUNT",
-        Some(AggregationType::Avg) => "AVG",
-        Some(AggregationType::Min) => "MIN",
-        Some(AggregationType::Max) => "MAX",
-        Some(AggregationType::CountDistinct) => "COUNT",
-        Some(AggregationType::Median) => "MEDIAN",
-        Some(AggregationType::Custom) => return Ok(None),
+    // Derived and cumulative measures have no aggregation: callers expand them themselves.
+    let Some(aggregation) = measure.aggregation_type() else {
+        return Ok(None);
+    };
+    let aggregate = match aggregation {
+        AggregationType::Sum => "SUM",
+        AggregationType::Count => "COUNT",
+        AggregationType::Avg => "AVG",
+        AggregationType::Min => "MIN",
+        AggregationType::Max => "MAX",
+        AggregationType::CountDistinct => "COUNT",
+        AggregationType::Median => "MEDIAN",
+        AggregationType::Custom => return Ok(None),
     };
 
     let mut expr =
@@ -1430,8 +1605,8 @@ fn metric_expression(
         }
         None => expr,
     };
-    Ok(Some(match measure.aggregation_type {
-        Some(AggregationType::CountDistinct) => format!("{aggregate}(DISTINCT {inner})"),
+    Ok(Some(match aggregation {
+        AggregationType::CountDistinct => format!("{aggregate}(DISTINCT {inner})"),
         _ => format!("{aggregate}({inner})"),
     }))
 }
@@ -1804,6 +1979,45 @@ fn physical_source(schema_name: Option<&str>, table_name: &str) -> String {
     }
 }
 
+/// The `source` of a table entity: the dotted string when import reads it
+/// back as the same schema and table, the structured form otherwise, such
+/// as for `public` + `orders.v2` or a name with a space. A consumer that
+/// reads string sources only refuses the structured form, so it is written
+/// only where the string would name another table. Two cases keep the
+/// string, and the round-trip check in [`export_model`] warns about them:
+/// a schema `database.schema`, which import splits into a database it
+/// checks and a schema, and a blank name, which import refuses or reads as
+/// a query.
+fn table_source(schema_name: Option<&str>, table_name: &str) -> Source {
+    use crate::metadata::ossie::import::{classify_source, SourceKind};
+    let text = physical_source(schema_name, table_name);
+    let keep_text = match classify_source(&text) {
+        SourceKind::Table {
+            database: None,
+            schema,
+            table,
+        } => schema.as_deref() == schema_name && table == table_name,
+        SourceKind::Table {
+            database: Some(database),
+            schema: Some(schema),
+            table,
+        } => schema_name == Some(format!("{database}.{schema}").as_str()) && table == table_name,
+        _ => false,
+    };
+    let blank = schema_name.is_some_and(|schema| schema.trim().is_empty()) || table_name.trim().is_empty();
+    if keep_text || blank {
+        Source::Text(text)
+    } else {
+        Source::Structured(StructuredSource::Table {
+            identifier: schema_name
+                .into_iter()
+                .chain([table_name])
+                .map(str::to_string)
+                .collect(),
+        })
+    }
+}
+
 /// Writes the expressions of one layer: labeled with the platform's dialect
 /// token ([`preferred_dialect`](crate::metadata::ossie::import::preferred_dialect)),
 /// ANSI_SQL the only slot for a platform without one, and parsed with the
@@ -1831,6 +2045,19 @@ impl ExpressionWriter<'_> {
         Expression {
             sql: crate::metadata::ossie::portable::portable_sql(expr, self.dialect),
             nonportable_dialects: dialects,
+        }
+    }
+
+    /// Generic SQL, the same on every platform, such as the window of a
+    /// cumulative measure: the platform's own slot would claim it as that
+    /// platform's syntax, and no window is portable.
+    fn generic_expression(&self, expr: &str) -> Expression {
+        Expression {
+            sql: None,
+            nonportable_dialects: vec![DialectExpression {
+                dialect: OssieDialect::AnsiSql,
+                expression: expr.to_string(),
+            }],
         }
     }
 }
@@ -1903,7 +2130,8 @@ mod tests {
     use super::*;
     use crate::metadata::ossie::import::{import, ImportOptions};
     use crate::metadata::{
-        DimensionBuilder, EntityBuilder, JoinType, MeasureBuilder, MetadataBuilder, RelationshipBuilder,
+        CumulativeGrain, DimensionBuilder, EntityBuilder, JoinType, MeasureBuilder, MetadataBuilder,
+        RelationshipBuilder, WindowChoice,
     };
     use crate::sqlparser::dialect::GenericDialect;
 
@@ -3903,51 +4131,53 @@ mod tests {
     }
 
     #[test]
-    fn table_name_that_reimports_as_query_gets_a_warning() {
-        let metadata = MetadataBuilder::new()
-            .catalog("layer")
-            .entity(EntityBuilder::new("orders").table_name("order lines").build())
-            .build();
+    fn a_table_the_dotted_string_would_rebind_is_written_structured_and_round_trips() {
+        // (schema_name, table_name, identifier in the document)
+        let cases: [(Option<&str>, &str, &str); 3] = [
+            (Some("public"), "orders.v2", "[public, orders.v2]"),
+            (None, "order lines", "[order lines]"),
+            (Some("My Schema"), "orders", "[My Schema, orders]"),
+        ];
+        for (schema, table, identifier) in cases {
+            let mut entity = EntityBuilder::new("orders").table_name(table);
+            if let Some(schema) = schema {
+                entity = entity.schema_name(schema);
+            }
+            let metadata = MetadataBuilder::new().catalog("layer").entity(entity.build()).build();
 
-        let success = export(&metadata).unwrap();
+            let success = export(&metadata).unwrap();
 
-        assert_eq!(success.counts.dataset_count, 1);
-        let diagnostic = success
-            .diagnostics
-            .iter()
-            .find(|d| d.code == codes::SOURCE_NOT_IMPORTABLE)
-            .expect("round-trip warning");
-        assert_eq!(diagnostic.dataset.as_deref(), Some("orders"));
-    }
+            let document: OssieDocument = serde_yaml_bw::from_str(&success.yaml).unwrap();
+            let Source::Structured(StructuredSource::Table { identifier: written }) =
+                &document.model.datasets[0].source
+            else {
+                panic!("{table}: expected a structured source in\n{}", success.yaml);
+            };
+            assert_eq!(format!("[{}]", written.join(", ")), identifier);
+            assert!(
+                !success
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == codes::SOURCE_NOT_IMPORTABLE),
+                "{table}: {:?}",
+                success.diagnostics
+            );
 
-    #[test]
-    fn a_dotted_table_name_that_rebinds_on_re_import_is_warned_about() {
-        let metadata = MetadataBuilder::new()
-            .catalog("layer")
-            .entity(
-                EntityBuilder::new("orders")
-                    .schema_name("public")
-                    .table_name("orders.v2")
-                    .build(),
+            let imported = crate::metadata::ossie::import::import(
+                success.yaml.as_bytes(),
+                &crate::metadata::ossie::import::ImportOptions {
+                    database: None,
+                    platform: "postgres".to_string(),
+                    existing_files: Vec::new(),
+                },
             )
-            .build();
-
-        let success = export(&metadata).unwrap();
-
-        let diagnostic = success
-            .diagnostics
-            .iter()
-            .find(|d| d.code == codes::SOURCE_NOT_IMPORTABLE)
-            .expect("round-trip warning");
-        assert_eq!(diagnostic.dataset.as_deref(), Some("orders"));
-        assert!(
-            diagnostic
-                .message
-                .contains("table 'v2' in schema 'orders', not the table it was exported from"),
-            "{}",
-            diagnostic.message
-        );
-        assert!(!diagnostic.message.contains("names database"), "{}", diagnostic.message);
+            .unwrap();
+            let content = &imported.files[0].content;
+            assert!(content.contains(&format!("table_name = \"{table}\"")), "{content}");
+            if let Some(schema) = schema {
+                assert!(content.contains(&format!("schema_name = \"{schema}\"")), "{content}");
+            }
+        }
     }
 
     #[test]
@@ -4890,5 +5120,513 @@ entity "orders" {
                 .collect();
             assert_eq!(dialects, expected, "{platform}");
         }
+    }
+
+    fn cumulative(name: &str, base: &str, frame: CumulativeFrame) -> Measure {
+        MeasureBuilder::new(name).cumulative(base, frame, "order_date").build()
+    }
+
+    /// `orders` with an `order_date` dimension over `date_sql`, on Snowflake,
+    /// whose own dialect slot the cumulative metrics must stay out of.
+    fn dated_orders(date_sql: &str, measures: Vec<Measure>) -> Metadata {
+        let mut entity = EntityBuilder::new("orders").table_name("orders").dimension(
+            DimensionBuilder::new("order_date")
+                .data_type(DataType::Date)
+                .expr(date_sql)
+                .build(),
+        );
+        for measure in measures {
+            entity = entity.measure(measure);
+        }
+        MetadataBuilder::new()
+            .catalog("layer")
+            .platform("snowflake")
+            .entity(entity.build())
+            .build()
+    }
+
+    /// An exported metric, model-scoped or dataset-scoped.
+    fn exported_metric(yaml: &str, metric: &str) -> serde_json::Value {
+        let doc: serde_json::Value = serde_yaml_bw::from_str(yaml).unwrap();
+        let datasets = doc["datasets"].as_array().unwrap();
+        doc["metrics"]
+            .as_array()
+            .into_iter()
+            .chain(datasets.iter().filter_map(|d| d["metrics"].as_array()))
+            .flatten()
+            .find(|m| m["name"].as_str() == Some(metric))
+            .unwrap_or_else(|| panic!("metric '{metric}' not exported:\n{yaml}"))
+            .clone()
+    }
+
+    fn metric_dialects(yaml: &str, metric: &str) -> Vec<String> {
+        exported_metric(yaml, metric)["expression"]["nonportable_dialects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["dialect"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn metric_payload(yaml: &str, metric: &str) -> serde_json::Value {
+        exported_metric(yaml, metric)["nonportable_extensions"][0]["data"].clone()
+    }
+
+    #[test]
+    fn cumulative_measures_export_as_windows_in_the_ansi_slot() {
+        let days = |count| CumulativeFrame::Rolling {
+            count,
+            unit: CumulativeUnit::Day,
+        };
+        let cases = [
+            (
+                cumulative("revenue_3d", "revenue", days(3)),
+                "ORDER BY order_date RANGE BETWEEN INTERVAL '3' DAY PRECEDING AND CURRENT ROW",
+            ),
+            (
+                cumulative(
+                    "revenue_2w",
+                    "revenue",
+                    CumulativeFrame::Rolling {
+                        count: 2,
+                        unit: CumulativeUnit::Week,
+                    },
+                ),
+                "ORDER BY order_date RANGE BETWEEN INTERVAL '14' DAY PRECEDING AND CURRENT ROW",
+            ),
+            (
+                cumulative(
+                    "revenue_1q",
+                    "revenue",
+                    CumulativeFrame::Rolling {
+                        count: 1,
+                        unit: CumulativeUnit::Quarter,
+                    },
+                ),
+                "ORDER BY order_date RANGE BETWEEN INTERVAL '3' MONTH PRECEDING AND CURRENT ROW",
+            ),
+            (
+                cumulative(
+                    "revenue_1y",
+                    "revenue",
+                    CumulativeFrame::Rolling {
+                        count: 1,
+                        unit: CumulativeUnit::Year,
+                    },
+                ),
+                "ORDER BY order_date RANGE BETWEEN INTERVAL '1' YEAR PRECEDING AND CURRENT ROW",
+            ),
+            (
+                cumulative(
+                    "revenue_mtd",
+                    "revenue",
+                    CumulativeFrame::ToDate(CumulativeGrain::Month),
+                ),
+                "PARTITION BY DATE_TRUNC('month', order_date) ORDER BY order_date \
+                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            ),
+            (
+                cumulative(
+                    "orders_total",
+                    "order_count",
+                    CumulativeFrame::ToDate(CumulativeGrain::All),
+                ),
+                "ORDER BY order_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            ),
+        ];
+        for (measure, window) in cases {
+            let name = measure.name.clone();
+            let base_sql = match name.as_str() {
+                "orders_total" => "COUNT(source.id)",
+                _ => "SUM(source.amount)",
+            };
+            let metadata = dated_orders(
+                "order_date",
+                vec![sum_of("revenue", "amount"), count_of("order_count", "id"), measure],
+            );
+
+            let success = export(&metadata).unwrap();
+
+            assert_eq!(success.counts.excluded_metric_count, 0, "{name}");
+            assert_eq!(
+                metric_sql(&success.yaml, &name),
+                format!("SUM({base_sql}) OVER ({window})"),
+                "{name}"
+            );
+            assert_eq!(metric_dialects(&success.yaml, &name), ["ANSI_SQL"], "{name}");
+            assert!(
+                exported_metric(&success.yaml, &name)["expression"].get("sql").is_none(),
+                "{name}"
+            );
+            assert_eq!(
+                metric_dialects(&success.yaml, "revenue"),
+                ["SNOWFLAKE", "ANSI_SQL"],
+                "{name}"
+            );
+            assert_eq!(approximated_items(&success), [name.as_str()], "{name}");
+        }
+    }
+
+    #[test]
+    fn cumulative_measure_warns_that_it_is_exact_only_grouped_by_its_time_dimension() {
+        let metadata = dated_orders(
+            "order_date",
+            vec![
+                sum_of("revenue", "amount"),
+                cumulative(
+                    "revenue_mtd",
+                    "revenue",
+                    CumulativeFrame::ToDate(CumulativeGrain::Month),
+                ),
+            ],
+        );
+
+        let success = export(&metadata).unwrap();
+
+        let warning = success
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::MEASURE_APPROXIMATED)
+            .expect("cumulative measure is approximated");
+        assert_eq!(warning.item.as_deref(), Some("revenue_mtd"));
+        assert!(
+            warning
+                .message
+                .contains("exact only for a consumer that groups by 'order_date' alone"),
+            "{}",
+            warning.message
+        );
+    }
+
+    #[test]
+    fn cumulative_measures_round_trip_through_the_coginiti_extension() {
+        let metadata = dated_orders(
+            "order_date",
+            vec![
+                sum_of("revenue", "amount"),
+                cumulative(
+                    "revenue_3d",
+                    "revenue",
+                    CumulativeFrame::Rolling {
+                        count: 3,
+                        unit: CumulativeUnit::Day,
+                    },
+                ),
+                cumulative(
+                    "revenue_1m",
+                    "revenue",
+                    CumulativeFrame::Rolling {
+                        count: 1,
+                        unit: CumulativeUnit::Month,
+                    },
+                ),
+                cumulative(
+                    "revenue_mtd",
+                    "revenue",
+                    CumulativeFrame::ToDate(CumulativeGrain::Month),
+                ),
+            ],
+        );
+
+        let success = export(&metadata).unwrap();
+
+        let payload = metric_payload(&success.yaml, "revenue_3d");
+        assert_eq!(
+            payload["cumulative"],
+            serde_json::json!({"base": "revenue", "window": "3 days", "time_dimension": "order_date"})
+        );
+        // dataset-scoped: the dataset that declares the metric anchors it
+        assert!(payload.get("entity").is_none(), "{payload}");
+        assert_eq!(
+            metric_payload(&success.yaml, "revenue_1m")["cumulative"],
+            serde_json::json!({"base": "revenue", "window": "1 month", "time_dimension": "order_date"})
+        );
+        assert_eq!(
+            metric_payload(&success.yaml, "revenue_mtd")["cumulative"],
+            serde_json::json!({"base": "revenue", "grain_to_date": "month", "time_dimension": "order_date"})
+        );
+
+        let content = reimport(&success.yaml);
+        let rolling = measure_block(&content, "revenue_3d");
+        assert!(rolling.contains("expr = \"revenue\""), "{rolling}");
+        assert!(rolling.contains("window = \"3 days\""), "{rolling}");
+        assert!(rolling.contains("time_dimension = \"order_date\""), "{rolling}");
+        assert!(!rolling.contains("aggregation_type"), "{rolling}");
+        let one_unit = measure_block(&content, "revenue_1m");
+        assert!(one_unit.contains("window = \"1 month\""), "{one_unit}");
+        let to_date = measure_block(&content, "revenue_mtd");
+        assert!(to_date.contains("grain_to_date = \"month\""), "{to_date}");
+        assert!(!to_date.contains("window"), "{to_date}");
+    }
+
+    #[test]
+    fn cumulative_measure_declared_before_its_base_round_trips() {
+        let metadata = dated_orders(
+            "order_date",
+            vec![
+                cumulative(
+                    "revenue_mtd",
+                    "revenue",
+                    CumulativeFrame::ToDate(CumulativeGrain::Month),
+                ),
+                sum_of("revenue", "amount"),
+            ],
+        );
+
+        let success = export(&metadata).unwrap();
+
+        let content = reimport(&success.yaml);
+        assert!(measure_block(&content, "revenue").contains("aggregation_type = \"sum\""));
+        assert!(measure_block(&content, "revenue_mtd").contains("grain_to_date = \"month\""));
+    }
+
+    #[test]
+    fn cumulative_measure_folds_a_filtered_base_and_names_its_time_dimension() {
+        let base = MeasureBuilder::new("paid_revenue")
+            .aggregation_type(AggregationType::Sum)
+            .expr("amount")
+            .filter("status = 'paid'")
+            .build();
+        let metadata = dated_orders(
+            "CAST(created_at AS DATE)",
+            vec![
+                base,
+                cumulative(
+                    "paid_ytd",
+                    "paid_revenue",
+                    CumulativeFrame::ToDate(CumulativeGrain::Year),
+                ),
+            ],
+        );
+
+        let success = export(&metadata).unwrap();
+
+        assert_eq!(
+            metric_sql(&success.yaml, "paid_ytd"),
+            "SUM(SUM(CASE WHEN source.status = 'paid' THEN source.amount END)) OVER (\
+             PARTITION BY DATE_TRUNC('year', order_date) \
+             ORDER BY order_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+        );
+        let content = reimport(&success.yaml);
+        assert!(measure_block(&content, "paid_revenue").contains("filter = \"status = 'paid'\""));
+        assert!(measure_block(&content, "paid_ytd").contains("grain_to_date = \"year\""));
+    }
+
+    /// Its base reads another entity, so the window is model-scoped with it.
+    #[test]
+    fn cumulative_measure_over_a_base_reaching_another_entity_is_model_scoped() {
+        let base = MeasureBuilder::new("emea_revenue")
+            .aggregation_type(AggregationType::Sum)
+            .expr("amount")
+            .filter("customers.region = 'EMEA'")
+            .build();
+        let orders = EntityBuilder::new("orders")
+            .table_name("orders")
+            .dimension(
+                DimensionBuilder::new("order_date")
+                    .data_type(DataType::Date)
+                    .expr("order_date")
+                    .build(),
+            )
+            .dimension(DimensionBuilder::new("amount").expr("amount").build())
+            .dimension(DimensionBuilder::new("customer_id").expr("customer_id").build())
+            .measure(cumulative(
+                "emea_mtd",
+                "emea_revenue",
+                CumulativeFrame::ToDate(CumulativeGrain::Month),
+            ))
+            .measure(base)
+            .relationship(
+                RelationshipBuilder::new("customer")
+                    .from_entity("orders")
+                    .to_entity("customers")
+                    .expr("orders.customer_id = customers.id")
+                    .join_type(JoinType::ManyToOne)
+                    .build(),
+            )
+            .build();
+        let customers = EntityBuilder::new("customers")
+            .table_name("customers")
+            .dimension(DimensionBuilder::new("id").expr("id").build())
+            .dimension(DimensionBuilder::new("region").expr("region").build())
+            .build();
+        let metadata = MetadataBuilder::new()
+            .catalog("layer")
+            .entity(orders)
+            .entity(customers)
+            .build();
+
+        let success = export(&metadata).unwrap();
+
+        assert_eq!(
+            metric_sql(&success.yaml, "emea_mtd"),
+            "SUM(SUM(CASE WHEN customers.region = 'EMEA' THEN orders.amount END)) OVER (\
+             PARTITION BY DATE_TRUNC('month', orders.order_date) ORDER BY orders.order_date \
+             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+        );
+        assert_eq!(metric_payload(&success.yaml, "emea_mtd")["entity"], "orders");
+        let content = reimport(&success.yaml);
+        assert!(measure_block(&content, "emea_mtd").contains("grain_to_date = \"month\""));
+    }
+
+    #[test]
+    fn derived_measure_over_a_cumulative_measure_is_excluded() {
+        let metadata = dated_orders(
+            "order_date",
+            vec![
+                sum_of("revenue", "amount"),
+                cumulative(
+                    "revenue_mtd",
+                    "revenue",
+                    CumulativeFrame::ToDate(CumulativeGrain::Month),
+                ),
+                derived("mtd_share", "revenue / revenue_mtd"),
+            ],
+        );
+
+        let success = export(&metadata).unwrap();
+
+        assert_eq!(
+            exclusion_message(&success, "mtd_share"),
+            "measure 'orders.mtd_share' was excluded: it references cumulative measure 'orders.revenue_mtd', \
+             which a derived measure cannot use"
+        );
+    }
+
+    /// `accounts`, a balance per account and date, plus `extra` entities.
+    fn balances(measures: Vec<Measure>, extra: Vec<Entity>) -> Metadata {
+        let mut entity = EntityBuilder::new("accounts")
+            .table_name("account_balances")
+            .dimension(
+                DimensionBuilder::new("balance_date")
+                    .data_type(DataType::Date)
+                    .expr("balance_date")
+                    .build(),
+            )
+            .dimension(DimensionBuilder::new("account_id").expr("account_id").build());
+        for measure in measures {
+            entity = entity.measure(measure);
+        }
+        let mut metadata = MetadataBuilder::new().catalog("layer").entity(entity.build());
+        for entity in extra {
+            metadata = metadata.entity(entity);
+        }
+        metadata.build()
+    }
+
+    fn balance(name: &str, window_choice: WindowChoice, window_groupings: &[&str]) -> Measure {
+        MeasureBuilder::new(name)
+            .aggregation_type(AggregationType::Sum)
+            .expr("balance")
+            .non_additive("balance_date", window_choice, window_groupings)
+            .build()
+    }
+
+    #[test]
+    fn non_additive_measure_exports_its_plain_aggregate_and_warns() {
+        let metadata = balances(vec![balance("ending_balance", WindowChoice::Last, &[])], vec![]);
+
+        let success = export(&metadata).unwrap();
+
+        assert_eq!(metric_sql(&success.yaml, "ending_balance"), "SUM(source.balance)");
+        assert_eq!(
+            metric_payload(&success.yaml, "ending_balance")["non_additive"],
+            serde_json::json!({"dimension": "balance_date", "window_choice": "last"})
+        );
+        let warnings: Vec<&Diagnostic> = success
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == codes::MEASURE_APPROXIMATED)
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert_eq!(warnings[0].item.as_deref(), Some("ending_balance"));
+        assert_eq!(
+            warnings[0].message,
+            "measure 'accounts.ending_balance' was exported as its plain aggregate, which adds up every \
+             'balance_date'; the numbers are exact only for a consumer that groups by 'balance_date' (the \
+             non_additive block is preserved in the COGINITI extension)"
+        );
+    }
+
+    #[test]
+    fn non_additive_measures_round_trip_through_the_coginiti_extension() {
+        let filtered = MeasureBuilder::new("a_ending_balance")
+            .aggregation_type(AggregationType::Sum)
+            .expr("balance")
+            .filter("account_id LIKE 'A%'")
+            .non_additive("balance_date", WindowChoice::Last, &[])
+            .build();
+        let metadata = balances(
+            vec![
+                balance("ending_balance", WindowChoice::Last, &[]),
+                balance("opening_balance", WindowChoice::First, &["account_id"]),
+                filtered,
+            ],
+            vec![],
+        );
+
+        let success = export(&metadata).unwrap();
+
+        assert_eq!(
+            metric_payload(&success.yaml, "opening_balance")["non_additive"],
+            serde_json::json!({
+                "dimension": "balance_date",
+                "window_choice": "first",
+                "window_groupings": ["account_id"]
+            })
+        );
+        let content = reimport(&success.yaml);
+        let ending = measure_block(&content, "ending_balance");
+        for line in [
+            "aggregation_type = \"sum\"",
+            "expr = \"balance\"",
+            "non_additive {",
+            "dimension = \"balance_date\"",
+            "window_choice = \"last\"",
+        ] {
+            assert!(ending.contains(line), "{line}:\n{ending}");
+        }
+        assert!(!ending.contains("window_groupings"), "{ending}");
+        let opening = measure_block(&content, "opening_balance");
+        assert!(opening.contains("window_choice = \"first\""), "{opening}");
+        // hcl-rs writes one array item per line.
+        let groupings = opening.split("window_groupings = [").nth(1).map(str::trim_start);
+        assert!(
+            groupings.is_some_and(|rest| rest.starts_with("\"account_id\"")),
+            "{opening}"
+        );
+        let filtered = measure_block(&content, "a_ending_balance");
+        assert!(filtered.contains("filter = \"account_id LIKE 'A%'\""), "{filtered}");
+        assert!(filtered.contains("window_choice = \"last\""), "{filtered}");
+    }
+
+    #[test]
+    fn derived_measure_over_a_non_additive_measure_is_excluded() {
+        let customers = EntityBuilder::new("customers")
+            .table_name("customers")
+            .dimension(DimensionBuilder::new("segment").expr("segment").build())
+            .measure(derived("customer_balance", "accounts.ending_balance"))
+            .build();
+        let metadata = balances(
+            vec![
+                balance("ending_balance", WindowChoice::Last, &[]),
+                balance("opening_balance", WindowChoice::First, &[]),
+                derived("balance_change", "ending_balance - opening_balance"),
+            ],
+            vec![customers],
+        );
+
+        let success = export(&metadata).unwrap();
+
+        assert_eq!(
+            exclusion_message(&success, "balance_change"),
+            "measure 'accounts.balance_change' was excluded: it references non-additive measure \
+             'accounts.ending_balance', whose plain aggregate would add up every 'balance_date'"
+        );
+        assert_eq!(
+            exclusion_message(&success, "customer_balance"),
+            "measure 'customers.customer_balance' was excluded: it references non-additive measure \
+             'accounts.ending_balance', whose plain aggregate would add up every 'balance_date'"
+        );
     }
 }

@@ -54,9 +54,7 @@ pub struct SemanticModel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Dataset {
     pub name: String,
-    /// Physical reference (`database.schema.table`, fewer parts allowed)
-    /// or a SQL query.
-    pub source: String,
+    pub source: Source,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub primary_key: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -73,6 +71,37 @@ pub struct Dataset {
     pub metrics: Vec<Metric>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nonportable_extensions: Vec<NonportableExtension>,
+}
+
+/// A dataset's `source`: a string, or an object identified by `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Source {
+    /// A physical reference (`database.schema.table`, fewer parts allowed)
+    /// or a SQL query.
+    Text(String),
+    Structured(StructuredSource),
+}
+
+/// The object form of a `source`. The schema accepts only the kinds named
+/// here, so a document with another kind fails validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StructuredSource {
+    /// A table or view: name parts, outermost first, each one name as
+    /// stored, so a part may contain `.` and needs no quoting.
+    Table { identifier: Vec<String> },
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Source::Text(text) => f.write_str(text),
+            Source::Structured(StructuredSource::Table { identifier }) => {
+                write!(f, "table [{}]", identifier.join(", "))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

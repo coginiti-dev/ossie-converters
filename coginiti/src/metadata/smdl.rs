@@ -91,6 +91,7 @@ pub struct SmdlEntity {
     pub description: Option<Spanned<String>>,
     pub synonyms: Vec<Spanned<String>>,
     pub primary_key: Vec<Spanned<String>>,
+    pub time_dimension: Option<Spanned<String>>,
     pub dimensions: IndexMap<String, SmdlDimension>,
     pub measures: IndexMap<String, SmdlMeasure>,
     pub relationships: IndexMap<String, SmdlRelationship>,
@@ -120,6 +121,20 @@ pub struct SmdlMeasure {
     pub synonyms: Vec<Spanned<String>>,
     pub hidden: Option<Spanned<bool>>,
     pub filter: Option<Spanned<String>>,
+    pub window: Option<Spanned<String>>,
+    pub grain_to_date: Option<Spanned<String>>,
+    pub time_dimension: Option<Spanned<String>>,
+    pub non_additive: Option<SmdlNonAdditive>,
+    pub def_span: Span,
+}
+
+/// A measure's `non_additive` block as written. The provider resolves the
+/// missing `dimension` and checks every value.
+#[derive(Debug, Clone)]
+pub struct SmdlNonAdditive {
+    pub dimension: Option<Spanned<String>>,
+    pub window_choice: Option<Spanned<String>>,
+    pub window_groupings: Vec<Spanned<String>>,
     pub def_span: Span,
 }
 
@@ -228,6 +243,7 @@ struct EntityAttrs {
     description: Option<Spanned<String>>,
     synonyms: Vec<Spanned<String>>,
     primary_key: Vec<Spanned<String>>,
+    time_dimension: Option<Spanned<String>>,
 }
 
 #[derive(Default)]
@@ -240,6 +256,9 @@ struct FieldAttrs {
     synonyms: Vec<Spanned<String>>,
     hidden: Option<Spanned<bool>>,
     filter: Option<Spanned<String>>,
+    window: Option<Spanned<String>>,
+    grain_to_date: Option<Spanned<String>>,
+    time_dimension: Option<Spanned<String>>,
     join_type: Option<Spanned<String>>,
 }
 
@@ -300,7 +319,8 @@ fn parse_file_body(body: &Body, spans: &FileSpanBuilder, source: &str) -> Result
                     // the second label token as the diagnostic span.
                     return Err(syntax_error(format!("Duplicate entity '{}'", name), Some(name_span)));
                 }
-                entities.insert(name.clone(), parse_entity_block(block, spans)?);
+                let entity = parse_entity_block(&name, block, spans)?;
+                entities.insert(name, entity);
             }
             Structure::Block(block) if block.ident.as_str() == "domain" => {
                 let (name, name_span) = single_string_label(block, spans, "domain")?;
@@ -551,7 +571,7 @@ fn parse_tenant_entity_override_block(
     })
 }
 
-fn parse_entity_block(block: &Block, spans: &FileSpanBuilder) -> Result<SmdlEntity, SmdlSyntaxError> {
+fn parse_entity_block(entity: &str, block: &Block, spans: &FileSpanBuilder) -> Result<SmdlEntity, SmdlSyntaxError> {
     let mut attrs = EntityAttrs::default();
     let mut dimensions = IndexMap::new();
     let mut measures = IndexMap::new();
@@ -569,6 +589,7 @@ fn parse_entity_block(block: &Block, spans: &FileSpanBuilder) -> Result<SmdlEnti
                 "description" => attrs.description = Some(expect_string_attr(attr, spans)?),
                 "synonyms" => attrs.synonyms = expect_string_array_attr(attr, spans)?,
                 "primary_key" => attrs.primary_key = expect_string_array_attr(attr, spans)?,
+                "time_dimension" => attrs.time_dimension = Some(expect_string_attr(attr, spans)?),
                 other => {
                     return Err(syntax_error(
                         format!("Unknown attribute '{}'", other),
@@ -599,7 +620,12 @@ fn parse_entity_block(block: &Block, spans: &FileSpanBuilder) -> Result<SmdlEnti
                             Some(child_name_span),
                         ));
                     }
-                    measures.insert(name, parse_measure_block(child, spans)?);
+                    // Named the way the provider names a measure in its errors.
+                    let measure = parse_measure_block(child, spans).map_err(|err| SmdlSyntaxError {
+                        message: format!("measure '{entity}.{name}': {}", err.message),
+                        ..err
+                    })?;
+                    measures.insert(name, measure);
                 }
                 "relationship" => {
                     let (name, child_name_span) = single_string_label(child, spans, "relationship")?;
@@ -633,6 +659,7 @@ fn parse_entity_block(block: &Block, spans: &FileSpanBuilder) -> Result<SmdlEnti
         description: attrs.description,
         synonyms: attrs.synonyms,
         primary_key: attrs.primary_key,
+        time_dimension: attrs.time_dimension,
         dimensions,
         measures,
         relationships,
@@ -675,8 +702,13 @@ fn parse_measure_block(block: &Block, spans: &FileSpanBuilder) -> Result<SmdlMea
             "synonyms",
             "hidden",
             "filter",
+            "window",
+            "grain_to_date",
+            "time_dimension",
+            NON_ADDITIVE_BLOCK,
         ],
     )?;
+    let non_additive = parse_measure_non_additive(block, spans)?;
     let def_span = required_span(block, spans);
     Ok(SmdlMeasure {
         label: attrs.label,
@@ -691,7 +723,72 @@ fn parse_measure_block(block: &Block, spans: &FileSpanBuilder) -> Result<SmdlMea
         synonyms: attrs.synonyms,
         hidden: attrs.hidden,
         filter: attrs.filter,
+        window: attrs.window,
+        grain_to_date: attrs.grain_to_date,
+        time_dimension: attrs.time_dimension,
+        non_additive,
         def_span,
+    })
+}
+
+const NON_ADDITIVE_BLOCK: &str = "non_additive";
+
+/// The measure's `non_additive` block, if it has one; a second one is an error.
+fn parse_measure_non_additive(
+    measure: &Block,
+    spans: &FileSpanBuilder,
+) -> Result<Option<SmdlNonAdditive>, SmdlSyntaxError> {
+    let mut non_additive = None;
+    for child in measure
+        .body
+        .iter()
+        .filter_map(Structure::as_block)
+        .filter(|child| child.ident.as_str() == NON_ADDITIVE_BLOCK)
+    {
+        if non_additive.is_some() {
+            return Err(syntax_error(
+                "Duplicate non_additive block: a measure declares one",
+                span_of(&child.ident, spans),
+            ));
+        }
+        non_additive = Some(parse_non_additive_block(child, spans)?);
+    }
+    Ok(non_additive)
+}
+
+fn parse_non_additive_block(block: &Block, spans: &FileSpanBuilder) -> Result<SmdlNonAdditive, SmdlSyntaxError> {
+    if let Some(label) = block.labels.first() {
+        return Err(syntax_error("non_additive blocks take no label", span_of(label, spans)));
+    }
+    let mut dimension = None;
+    let mut window_choice = None;
+    let mut window_groupings = Vec::new();
+    for structure in block.body.iter() {
+        match structure {
+            Structure::Attribute(attr) => match attr.key.as_str() {
+                "dimension" => dimension = Some(expect_string_attr(attr, spans)?),
+                "window_choice" => window_choice = Some(expect_string_attr(attr, spans)?),
+                "window_groupings" => window_groupings = expect_string_array_attr(attr, spans)?,
+                other => {
+                    return Err(syntax_error(
+                        format!("Unknown attribute '{}' in non_additive", other),
+                        span_of(&attr.key, spans),
+                    ));
+                }
+            },
+            Structure::Block(child) => {
+                return Err(syntax_error(
+                    format!("Unknown block type '{}' in non_additive", child.ident.as_str()),
+                    span_of(&child.ident, spans),
+                ));
+            }
+        }
+    }
+    Ok(SmdlNonAdditive {
+        dimension,
+        window_choice,
+        window_groupings,
+        def_span: required_span(block, spans),
     })
 }
 
@@ -998,6 +1095,8 @@ fn parse_domain_template_parameter_block(
     })
 }
 
+/// Reads the attributes named in `allowed`. A child block named there is skipped for the caller to
+/// parse; any other attribute or block is an error.
 fn parse_field_attrs(block: &Block, spans: &FileSpanBuilder, allowed: &[&str]) -> Result<FieldAttrs, SmdlSyntaxError> {
     let mut attrs = FieldAttrs::default();
     for structure in block.body.iter() {
@@ -1024,6 +1123,13 @@ fn parse_field_attrs(block: &Block, spans: &FileSpanBuilder, allowed: &[&str]) -
                 "filter" if allowed.contains(&"filter") => {
                     attrs.filter = Some(expect_sql_expression_attr(attr, spans)?)
                 }
+                "window" if allowed.contains(&"window") => attrs.window = Some(expect_string_attr(attr, spans)?),
+                "grain_to_date" if allowed.contains(&"grain_to_date") => {
+                    attrs.grain_to_date = Some(expect_string_attr(attr, spans)?)
+                }
+                "time_dimension" if allowed.contains(&"time_dimension") => {
+                    attrs.time_dimension = Some(expect_string_attr(attr, spans)?)
+                }
                 other => {
                     return Err(syntax_error(
                         format!("Unknown attribute '{}'", other),
@@ -1031,6 +1137,7 @@ fn parse_field_attrs(block: &Block, spans: &FileSpanBuilder, allowed: &[&str]) -
                     ));
                 }
             },
+            Structure::Block(child) if allowed.contains(&child.ident.as_str()) => {}
             Structure::Block(child) => {
                 return Err(syntax_error(
                     format!("Unknown block type '{}'", child.ident.as_str()),
@@ -1379,6 +1486,7 @@ pub fn parse_join_type(join_str: &str) -> Result<crate::metadata::types::JoinTyp
 /// Extract target entity name from join expression
 /// For expressions like "orders.customer_id = customers.customer_id", extracts "customer"
 /// The source_entity parameter is used to filter out the entity where the relationship is defined
+/// TODO: this should be moved into metadata and use DataFusion parser to initialize
 pub fn extract_target_entity(join_expr: &str, source_entity: &str) -> Result<String, String> {
     // Look for patterns like "table1.field = table2.field" or "table2.field = table1.field"
     // Split on '=' and analyze both sides
@@ -1421,6 +1529,163 @@ mod tests {
     fn parse_entity(hcl: &str) -> SmdlEntity {
         let file = SmdlFile::parse_standalone(hcl).expect("HCL should parse");
         file.entities.into_iter().next().expect("at least one entity").1
+    }
+
+    #[test]
+    fn parses_cumulative_measure_fields() {
+        let entity = parse_entity(
+            r#"
+            entity "orders" {
+                time_dimension = "order_date"
+                dimension "order_date" {
+                    type = "date"
+                    expr = "order_date"
+                }
+                measure "revenue_mtd" {
+                    type = "number"
+                    expr = "revenue"
+                    grain_to_date = "month"
+                    time_dimension = "ship_date"
+                }
+                measure "revenue_7d" {
+                    type = "number"
+                    expr = "revenue"
+                    window = "7 days"
+                }
+            }
+        "#,
+        );
+        assert_eq!(entity.time_dimension.unwrap().value, "order_date");
+        assert_eq!(
+            entity.measures["revenue_mtd"].grain_to_date.as_ref().unwrap().value,
+            "month"
+        );
+        assert_eq!(
+            entity.measures["revenue_mtd"].time_dimension.as_ref().unwrap().value,
+            "ship_date"
+        );
+        assert_eq!(entity.measures["revenue_7d"].window.as_ref().unwrap().value, "7 days");
+    }
+
+    #[test]
+    fn parses_non_additive_block_with_spans() {
+        let hcl = r#"
+entity "accounts" {
+  measure "ending_balance" {
+    type             = "number"
+    aggregation_type = "sum"
+    expr             = "balance"
+    non_additive {
+      dimension        = "date"
+      window_choice    = "last"
+      window_groupings = ["account_id", "region"]
+    }
+  }
+  measure "opening_balance" {
+    type             = "number"
+    aggregation_type = "sum"
+    expr             = "balance"
+    non_additive {}
+  }
+  measure "deposits" {
+    type             = "number"
+    aggregation_type = "sum"
+    expr             = "deposits"
+  }
+}
+"#;
+        let (file, map) = parse_with_map(hcl);
+        let measures = &file.entities["accounts"].measures;
+        let snippet = |span| map.snippet(span).unwrap();
+
+        let block = measures["ending_balance"].non_additive.as_ref().unwrap();
+        let dimension = block.dimension.as_ref().unwrap();
+        let window_choice = block.window_choice.as_ref().unwrap();
+        assert_eq!(
+            (dimension.value.as_str(), snippet(dimension.span)),
+            ("date", "\"date\"")
+        );
+        assert_eq!(
+            (window_choice.value.as_str(), snippet(window_choice.span)),
+            ("last", "\"last\"")
+        );
+        assert_eq!(
+            block
+                .window_groupings
+                .iter()
+                .map(|grouping| (grouping.value.as_str(), snippet(grouping.span)))
+                .collect::<Vec<_>>(),
+            [("account_id", "\"account_id\""), ("region", "\"region\"")]
+        );
+        assert!(snippet(block.def_span).starts_with("non_additive {"));
+
+        // Missing fields are the provider's to report, with the measure's name.
+        let empty = measures["opening_balance"].non_additive.as_ref().unwrap();
+        assert!(empty.dimension.is_none() && empty.window_choice.is_none() && empty.window_groupings.is_empty());
+        assert!(measures["deposits"].non_additive.is_none());
+    }
+
+    #[test]
+    fn rejects_malformed_non_additive_blocks() {
+        // (measure body after expr, message, text the error points at, which occurrence of that text)
+        for (body, message, snippet, occurrence) in [
+            (
+                "non_additive {\n window_choice = \"last\"\n}\nnon_additive {\n window_choice = \"first\"\n}",
+                "Duplicate non_additive block: a measure declares one",
+                "non_additive",
+                1,
+            ),
+            (
+                "non_additive \"x\" {\n}",
+                "non_additive blocks take no label",
+                "\"x\"",
+                0,
+            ),
+            (
+                "non_additive {\n window = \"last\"\n}",
+                "Unknown attribute 'window' in non_additive",
+                "window",
+                0,
+            ),
+            (
+                "non_additive {\n filter {\n }\n}",
+                "Unknown block type 'filter' in non_additive",
+                "filter",
+                0,
+            ),
+            (
+                "non_additive {\n window_choice = 1\n}",
+                "Attribute 'window_choice' must be a string",
+                "1",
+                0,
+            ),
+            (
+                "non_additive {\n dimension = [\"date\"]\n}",
+                "Attribute 'dimension' must be a string",
+                "[\"date\"]",
+                0,
+            ),
+            (
+                "non_additive {\n window_groupings = \"region\"\n}",
+                "Attribute 'window_groupings' must be an array of strings",
+                "\"region\"",
+                0,
+            ),
+            (
+                "non_additive = \"last\"",
+                "Unknown attribute 'non_additive'",
+                "non_additive",
+                0,
+            ),
+        ] {
+            let hcl = format!(
+                "entity \"accounts\" {{\n  measure \"ending_balance\" {{\n    type = \"number\"\n    \
+                 aggregation_type = \"sum\"\n    expr = \"balance\"\n{body}\n  }}\n}}\n"
+            );
+            let (err, expected_span, _) = parse_err_with_nth_expected_span(&hcl, snippet, occurrence);
+            assert_eq!(err.message, format!("measure 'accounts.ending_balance': {message}"));
+            assert_eq!(err.span, Some(expected_span), "{message}");
+        }
     }
 
     fn parse_with_map(hcl: &str) -> (SmdlFile, SourceMap) {
@@ -1659,7 +1924,7 @@ entity "orders" {
         assert_eq!(
             err,
             SmdlSyntaxError {
-                message: "Missing required attribute 'expr'".to_string(),
+                message: "measure 'orders.revenue': Missing required attribute 'expr'".to_string(),
                 span: Some(expected_span),
             }
         );

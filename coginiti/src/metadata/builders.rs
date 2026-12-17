@@ -17,8 +17,8 @@
 
 use crate::metadata::{
     AggregationType, ConnectionParameterDefinition, ConnectionParameterSpans, CslResolution, CslResolutionError,
-    DataType, Dimension, DomainDefinition, DomainTemplateDefinition, Entity, EntitySource, JoinType, Measure, Metadata,
-    ParameterValueType, Relationship, SourceMap, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME,
+    DataType, Dimension, DomainDefinition, DomainTemplateDefinition, Entity, EntitySource, JoinType, Measure,
+    MeasureKind, Metadata, ParameterValueType, Relationship, SourceMap, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME,
 };
 use std::sync::Arc;
 
@@ -131,6 +131,7 @@ impl EntityBuilder {
                 synonyms: vec![],
                 source: None,
                 primary_key: vec![],
+                time_dimension: None,
                 dimensions: vec![],
                 measures: vec![],
                 relationships: vec![],
@@ -205,6 +206,11 @@ impl EntityBuilder {
         S: Into<String>,
     {
         self.entity.primary_key = fields.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn time_dimension(mut self, name: &str) -> Self {
+        self.entity.time_dimension = Some(name.to_string());
         self
     }
 
@@ -336,7 +342,7 @@ impl MeasureBuilder {
                 data_type: DataType::Number,
                 hidden: false,
                 expr: name.to_string(),
-                aggregation_type: Some(AggregationType::Sum),
+                kind: MeasureKind::Simple(AggregationType::Sum),
                 filter: None,
                 spans: Default::default(),
             },
@@ -378,18 +384,46 @@ impl MeasureBuilder {
     }
 
     pub fn aggregation_type(mut self, aggregation_type: AggregationType) -> Self {
-        self.measure.aggregation_type = Some(aggregation_type);
+        self.measure.kind = MeasureKind::Simple(aggregation_type);
         self
     }
 
-    /// Mark this measure as derived (no aggregation_type).
+    /// Mark this measure as derived.
     pub fn derived(mut self) -> Self {
-        self.measure.aggregation_type = None;
+        self.measure.kind = MeasureKind::Derived;
         self
     }
 
     pub fn filter(mut self, filter: &str) -> Self {
         self.measure.filter = Some(filter.to_string());
+        self
+    }
+
+    /// Make this measure cumulative over `base`, which also becomes its `expr` as in SMDL.
+    pub fn cumulative(mut self, base: &str, frame: crate::metadata::CumulativeFrame, time_dimension: &str) -> Self {
+        self.measure.expr = base.to_string();
+        self.measure.kind = MeasureKind::Cumulative(crate::metadata::CumulativeMeasure {
+            base: base.to_string(),
+            frame,
+            time_dimension: time_dimension.to_string(),
+        });
+        self
+    }
+
+    /// Make this measure non-additive over `dimension`, keeping the aggregation set so far.
+    pub fn non_additive(
+        mut self,
+        dimension: &str,
+        window_choice: crate::metadata::WindowChoice,
+        window_groupings: &[&str],
+    ) -> Self {
+        let aggregation = self.measure.aggregation_type().cloned().unwrap_or(AggregationType::Sum);
+        self.measure.kind = MeasureKind::NonAdditive(crate::metadata::NonAdditiveMeasure {
+            aggregation,
+            dimension: dimension.to_string(),
+            window_choice,
+            window_groupings: window_groupings.iter().map(|name| name.to_string()).collect(),
+        });
         self
     }
 
@@ -556,7 +590,7 @@ mod tests {
         assert_eq!(measure.data_type, DataType::Boolean);
         assert!(measure.hidden);
         assert_eq!(measure.expr, "SUM(expr_here)");
-        assert_eq!(measure.aggregation_type, Some(AggregationType::Sum));
+        assert_eq!(measure.kind, MeasureKind::Simple(AggregationType::Sum));
     }
 
     #[test]

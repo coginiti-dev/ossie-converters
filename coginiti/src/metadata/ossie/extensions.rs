@@ -68,6 +68,16 @@ pub struct CoginitiExtension {
     /// shape again on re-import. Requires `entity`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derived_expr: Option<String>,
+    /// Metrics: the smdl fields of a cumulative measure, stashed when the
+    /// exported metric is its window over the base measure's aggregate.
+    /// Re-import restores the measure from them. Requires `entity`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cumulative: Option<CumulativeRef>,
+    /// Metrics: the smdl `non_additive` block of a measure, stashed when the
+    /// exported metric is its plain aggregate. Re-import adds the block to the
+    /// measure the metric SQL gives.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub non_additive: Option<NonAdditiveRef>,
     /// Fields: the authored smdl dimension expression, stashed when it names
     /// other dimensions. An Ossie field reads source columns only, so the
     /// exported expression has theirs spliced in; re-import restores the
@@ -143,6 +153,8 @@ impl CoginitiExtension {
             join_type,
             join_expr,
             derived_expr,
+            cumulative,
+            non_additive,
             field_expr,
             entity,
             csl,
@@ -156,6 +168,8 @@ impl CoginitiExtension {
             && join_type.is_none()
             && join_expr.is_none()
             && derived_expr.is_none()
+            && cumulative.is_none()
+            && non_additive.is_none()
             && field_expr.is_none()
             && entity.is_none()
             && csl.is_none()
@@ -163,6 +177,29 @@ impl CoginitiExtension {
             && original_name.is_none()
             && access_policy.is_none()
     }
+}
+
+/// A cumulative measure as smdl writes it. `window` and `grain_to_date` are
+/// exclusive, as in smdl.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CumulativeRef {
+    pub base: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grain_to_date: Option<String>,
+    pub time_dimension: String,
+}
+
+/// A measure's `non_additive` block, with the dimension always named, even
+/// when smdl took it from the entity's `time_dimension`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NonAdditiveRef {
+    pub dimension: String,
+    /// `"first"` or `"last"`.
+    pub window_choice: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub window_groupings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +326,23 @@ mod tests {
         let scan = scan(&[ext("coginiti", "not json")]);
         assert!(scan.coginiti.is_none());
         assert_eq!(scan.malformed_coginiti.len(), 1);
+    }
+
+    #[test]
+    fn non_additive_ref_reads_missing_window_groupings_as_empty() {
+        let scan = scan(&[ext(
+            "COGINITI",
+            "{\"v\":1,\"non_additive\":{\"dimension\":\"balance_date\",\"window_choice\":\"last\"}}",
+        )]);
+        let non_additive = scan.coginiti.unwrap().non_additive.unwrap();
+        assert_eq!(
+            non_additive,
+            NonAdditiveRef {
+                dimension: "balance_date".into(),
+                window_choice: "last".into(),
+                window_groupings: vec![],
+            }
+        );
     }
 
     #[test]

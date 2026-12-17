@@ -1,0 +1,538 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The non-additive measure models, for
+# tests/sql/retail/non_additive_measures.slt. Their `date` dimension is
+# `balance_date` and `record_date` here, because DATE is reserved on Oracle and
+# Teradata.
+
+entity "accounts" {
+  table_name     = "fact_na_account_balances"
+  primary_key    = ["account_id", "balance_date"]
+  time_dimension = "balance_date"
+
+  dimension "balance_date" {
+    type = "date"
+    expr = "balance_date"
+  }
+
+  dimension "account_id" {
+    type   = "text"
+    expr   = "account_id"
+    hidden = true
+  }
+
+  dimension "customer_id" {
+    type   = "text"
+    expr   = "customer_id"
+    hidden = true
+  }
+
+  dimension "region" {
+    type = "text"
+    expr = "region"
+  }
+
+  measure "deposit_amount" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "deposits"
+  }
+
+  measure "ending_balance" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "balance"
+
+    non_additive {
+      window_choice = "last"
+    }
+  }
+
+  measure "opening_balance" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "balance"
+
+    non_additive {
+      window_choice = "first"
+    }
+  }
+
+  measure "balance_change" {
+    type = "integer"
+    expr = "ending_balance - opening_balance"
+  }
+
+  # filter picks the rows searched for the date, so these read the balance at
+  # the last and the first date with a deposit over 100.
+  measure "balance_at_last_big_deposit" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "balance"
+    filter           = "deposits > 100"
+
+    non_additive {
+      window_choice = "last"
+    }
+  }
+
+  measure "balance_at_first_big_deposit" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "balance"
+    filter           = "deposits > 100"
+
+    non_additive {
+      window_choice = "first"
+    }
+  }
+
+  # ending_balance under the other aggregation types.
+  measure "avg_ending_balance" {
+    type             = "integer"
+    aggregation_type = "avg"
+    expr             = "balance"
+
+    non_additive {
+      window_choice = "last"
+    }
+  }
+
+  measure "min_ending_balance" {
+    type             = "integer"
+    aggregation_type = "min"
+    expr             = "balance"
+
+    non_additive {
+      window_choice = "last"
+    }
+  }
+
+  measure "max_ending_balance" {
+    type             = "integer"
+    aggregation_type = "max"
+    expr             = "balance"
+
+    non_additive {
+      window_choice = "last"
+    }
+  }
+
+  measure "distinct_ending_balances" {
+    type             = "integer"
+    aggregation_type = "count_distinct"
+    expr             = "balance"
+
+    non_additive {
+      window_choice = "last"
+    }
+  }
+
+  measure "median_ending_balance" {
+    type             = "integer"
+    aggregation_type = "median"
+    expr             = "balance"
+
+    non_additive {
+      window_choice = "last"
+    }
+  }
+
+  measure "custom_ending_balance" {
+    type             = "integer"
+    aggregation_type = "custom"
+    expr             = "SUM(balance)"
+
+    non_additive {
+      window_choice = "last"
+    }
+  }
+
+  # A derived measure that also reads a dimension.
+  measure "balance_if_west" {
+    type = "integer"
+    expr = "CASE WHEN region = 'West' THEN ending_balance ELSE 0 END"
+  }
+
+  relationship "customer" {
+    type = "many_to_one"
+    expr = "accounts.customer_id = customers.customer_id"
+  }
+
+  relationship "statement_lines" {
+    type = "one_to_many"
+    expr = "accounts.account_id = statement_lines.account_id AND accounts.balance_date = statement_lines.balance_date"
+  }
+}
+
+# The accounts rows plus A3, which has a NULL date, deposits of 7 and a
+# balance of 999. No primary key, so a join that repeats its rows is refused.
+entity "accounts_with_nulls" {
+  table_name     = "fact_na_account_balances_nulls"
+  time_dimension = "balance_date"
+
+  dimension "balance_date" {
+    type = "date"
+    expr = "balance_date"
+  }
+
+  dimension "account_id" {
+    type   = "text"
+    expr   = "account_id"
+    hidden = true
+  }
+
+  dimension "region" {
+    type = "text"
+    expr = "region"
+  }
+
+  measure "deposit_amount" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "deposits"
+  }
+
+  measure "ending_balance" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "balance"
+
+    non_additive {
+      window_choice = "last"
+    }
+  }
+
+  measure "opening_balance" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "balance"
+
+    non_additive {
+      window_choice = "first"
+    }
+  }
+
+  relationship "statement_lines" {
+    type = "one_to_many"
+    expr = "accounts_with_nulls.account_id = statement_lines.account_id AND accounts_with_nulls.balance_date = statement_lines.balance_date"
+  }
+}
+
+entity "customers" {
+  table_name  = "dim_na_customers"
+  primary_key = ["customer_id"]
+
+  dimension "customer_id" {
+    type = "text"
+    expr = "customer_id"
+  }
+
+  dimension "segment" {
+    type = "text"
+    expr = "segment"
+  }
+
+  # A measure of customers that reads a non-additive measure of accounts.
+  measure "customer_balance" {
+    type = "integer"
+    expr = "accounts.ending_balance"
+  }
+
+  # Both facts hang off customers, so a query over accounts and transactions
+  # is a chasm through this entity.
+  relationship "accounts" {
+    type = "one_to_many"
+    expr = "customers.customer_id = accounts.customer_id"
+  }
+
+  relationship "transactions" {
+    type = "one_to_many"
+    expr = "customers.customer_id = transactions.customer_id"
+  }
+}
+
+entity "transactions" {
+  table_name  = "fact_na_transactions"
+  primary_key = ["transaction_id"]
+
+  dimension "transaction_id" {
+    type = "integer"
+    expr = "transaction_id"
+  }
+
+  dimension "customer_id" {
+    type = "text"
+    expr = "customer_id"
+  }
+
+  measure "amount" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "amount"
+  }
+
+  relationship "customer" {
+    type = "many_to_one"
+    expr = "transactions.customer_id = customers.customer_id"
+  }
+}
+
+# One balance statement line per account and date, two for A1 and three for
+# B1 on 2026-02-28.
+entity "statement_lines" {
+  table_name  = "fact_na_statement_lines"
+  primary_key = ["line_id"]
+
+  dimension "line_id" {
+    type = "integer"
+    expr = "line_id"
+  }
+
+  dimension "account_id" {
+    type = "text"
+    expr = "account_id"
+  }
+
+  dimension "balance_date" {
+    type = "date"
+    expr = "balance_date"
+  }
+
+  measure "line_count" {
+    type             = "integer"
+    aggregation_type = "count"
+    expr             = "line_id"
+  }
+
+  relationship "account" {
+    type = "many_to_one"
+    expr = "statement_lines.account_id = accounts.account_id AND statement_lines.balance_date = accounts.balance_date"
+  }
+}
+
+entity "inventory" {
+  table_name     = "fact_na_inventory_snapshots"
+  primary_key    = ["snapshot_id"]
+  time_dimension = "snapshot_date"
+
+  dimension "snapshot_id" {
+    type   = "integer"
+    expr   = "snapshot_id"
+    hidden = true
+  }
+
+  dimension "snapshot_date" {
+    type = "date"
+    expr = "snapshot_date"
+  }
+
+  dimension "warehouse" {
+    type = "text"
+    expr = "warehouse"
+  }
+
+  dimension "product" {
+    type = "text"
+    expr = "product"
+  }
+
+  # Dense snapshots: one last date per group
+  measure "units_on_hand" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "quantity"
+
+    non_additive {
+      window_choice = "last"
+    }
+  }
+
+  # Sparse snapshots: each item's own last date
+  measure "units_on_hand_by_item" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "quantity"
+
+    non_additive {
+      window_choice    = "last"
+      window_groupings = ["warehouse", "product"]
+    }
+  }
+
+  # Each item's own first date
+  measure "first_units_by_item" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "quantity"
+
+    non_additive {
+      window_choice    = "first"
+      window_groupings = ["warehouse", "product"]
+    }
+  }
+
+  relationship "audits" {
+    type = "one_to_many"
+    expr = "inventory.snapshot_id = inventory_audits.snapshot_id"
+  }
+}
+
+# Kim audited snapshot 3, Widget B in WH-1 on 2026-01-15, twice. No other
+# snapshot has an audit. With no relationship back to inventory, a join of the
+# two starts from inventory and keeps the snapshots that have no audit.
+entity "inventory_audits" {
+  table_name  = "fact_na_inventory_audits"
+  primary_key = ["audit_id"]
+
+  dimension "audit_id" {
+    type   = "integer"
+    expr   = "audit_id"
+    hidden = true
+  }
+
+  dimension "snapshot_id" {
+    type   = "integer"
+    expr   = "snapshot_id"
+    hidden = true
+  }
+
+  dimension "auditor" {
+    type = "text"
+    expr = "auditor"
+  }
+
+  measure "audit_count" {
+    type             = "integer"
+    aggregation_type = "count"
+    expr             = "audit_id"
+  }
+}
+
+# Position 3 traded on the first day and settled last. By trade_date the last
+# row is position 2.
+entity "positions" {
+  table_name     = "fact_na_positions"
+  time_dimension = "trade_date"
+
+  dimension "trade_date" {
+    type = "date"
+    expr = "trade_date"
+  }
+
+  dimension "settled_at" {
+    type = "datetime"
+    expr = "settled_at"
+  }
+
+  # dimension overrides the entity's time_dimension
+  measure "last_settled_amount" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "amount"
+
+    non_additive {
+      dimension     = "settled_at"
+      window_choice = "last"
+    }
+  }
+}
+
+entity "employee_history" {
+  table_name     = "fact_na_employee_history"
+  primary_key    = ["employee_id", "record_date"]
+  time_dimension = "record_date"
+
+  dimension "record_date" {
+    type = "date"
+    expr = "record_date"
+  }
+
+  dimension "employee_id" {
+    type   = "text"
+    expr   = "employee_id"
+    hidden = true
+  }
+
+  dimension "department" {
+    type = "text"
+    expr = "department"
+  }
+
+  dimension "status" {
+    type   = "text"
+    expr   = "status"
+    hidden = true
+  }
+
+  # The status of each person's last record decides
+  measure "headcount" {
+    type             = "integer"
+    aggregation_type = "count"
+    expr             = "CASE WHEN status = 'employed' THEN employee_id END"
+
+    non_additive {
+      window_choice    = "last"
+      window_groupings = ["employee_id"]
+    }
+  }
+
+  # filter picks the rows searched: each person's last employed record
+  measure "last_employed_headcount" {
+    type             = "integer"
+    aggregation_type = "count"
+    expr             = "employee_id"
+    filter           = "status = 'employed'"
+
+    non_additive {
+      window_choice    = "last"
+      window_groupings = ["employee_id"]
+    }
+  }
+
+  relationship "employee" {
+    type = "many_to_one"
+    expr = "employee_history.employee_id = employees.employee_id"
+  }
+}
+
+entity "employees" {
+  table_name  = "dim_na_employees"
+  primary_key = ["employee_id"]
+
+  dimension "employee_id" {
+    type = "text"
+    expr = "employee_id"
+  }
+
+  dimension "current_department" {
+    type = "text"
+    expr = "current_department"
+  }
+
+  # Reads a filtered non-additive measure, grouped by a hidden dimension, of employee_history.
+  measure "employed_headcount" {
+    type = "integer"
+    expr = "employee_history.last_employed_headcount"
+  }
+
+  relationship "history" {
+    type = "one_to_many"
+    expr = "employees.employee_id = employee_history.employee_id"
+  }
+}

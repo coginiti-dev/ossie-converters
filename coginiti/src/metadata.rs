@@ -19,6 +19,7 @@
 mod builders;
 mod domain;
 mod layer_loader;
+mod non_additive;
 pub mod ossie;
 mod provider;
 mod relationship_graph;

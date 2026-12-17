@@ -101,7 +101,7 @@ entity "derived_measures" {
 
     # NOTE: "Explicit aggregation in expr" over physical columns
     # (e.g. SUM(amount - cost_val) / NULLIF(COUNT(*), 0)) is described
-    # in the design's Example 5 but is not currently
+    # in the design's Example 5 / AC Scenario 5 but is not currently
     # supported — physical columns are not in scope inside a derived
     # measure expr. See derived_measures.slt "Group A" header for
     # details.

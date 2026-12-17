@@ -90,7 +90,7 @@ Documents of other versions, including Ossie 0.1.1, are rejected.
 | Ossie | Coginiti `.smdl` |
 |---|---|
 | document (one model) | one layer: a folder of `.smdl` files, one entity per file |
-| `datasets[]` | `entity` blocks; `source` becomes `schema_name` + `table_name`, or `query` |
+| `datasets[]` | `entity` blocks; `source` becomes `schema_name` + `table_name`, or `query`. A structured source `{kind: table, identifier: [...]}` gives the same parts, each kept whole; `import` writes it when the dotted string would read back as another schema or table, such as for a name with `.` or a space |
 | `datasets[].fields[]` | `dimension` blocks; `datatype` selects the dimension `type`. A column that a measure, key or relationship names but no dimension declares becomes a hidden field |
 | `datasets[].metrics[]` (dataset-scoped) | `measure` blocks on that entity; `import` writes a plain measure over its own entity here |
 | `metrics[]` (model-scoped) | `measure` blocks on the entity the aggregate reads; a ratio of aggregates becomes hidden leaf measures plus a derived measure. `import` writes derived and cross-entity measures here |
@@ -109,6 +109,8 @@ Documents of other versions, including Ossie 0.1.1, are rejected.
 | `label` | dataset, metric, relationship | the `.smdl` label |
 | `filter`, `measure_expr` | metric | a filtered measure: the metric carries the CASE-folded aggregate, these keep the original filter and expression |
 | `derived_expr`, `entity` | metric | a derived measure's formula over other measures, and the entity that owns the measure |
+| `cumulative` | metric | a cumulative measure's base measure, `window` or `grain_to_date`, and time dimension; the metric carries the window over the base aggregate |
+| `non_additive` | metric | a non-additive measure's `non_additive` block; the metric carries the plain aggregate |
 | `join_type`, `join_expr` | relationship | the original cardinality and join condition when Ossie's column arrays carry only part of it |
 | `csl` | dataset | a source defined by a Coginiti CSL block: `{package, block}` |
 | `field_expr` | field | the authored dimension expression when it names other dimensions; the field itself reads source columns |
@@ -136,7 +138,8 @@ folded into the metric SQL and derived measures are expanded.
   left out on `import`.
 - **Data types:** `Time` becomes `text` and `DateTimeTz` becomes `datetime`.
 - **Databases:** `.smdl` has no database attribute. The database part of a
-  3-part `source` is checked against `--database` and then dropped.
+  3-part `source` is checked against `--database` and then dropped. A
+  structured source of 4 or more parts is refused (`source_not_importable`).
 - **Expressions keep one dialect.** `.smdl` stores one expression per
   dimension or measure, so the other entries are dropped on `export`.
 - **Access policies are not portable.** Ossie has no domains and no row
@@ -144,6 +147,10 @@ folded into the metric SQL and derived measures are expanded.
   `import` warns (`access_policy_not_portable`) and stashes the blocks in the
   COGINITI extension; `export` writes them back and reports each block it
   restores or leaves out.
+- **Cumulative and non-additive measures are approximated.** The window and
+  the plain aggregate are right only when the consumer groups by the time
+  dimension alone; `import` warns `measure_approximated`, and `export` restores
+  the measure from the COGINITI extension.
 - **`display_name` and `extended_metadata`** are not read and not written.
 
 ## Layout

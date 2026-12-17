@@ -16,8 +16,9 @@
 // under the License.
 
 //! Interop tests: import the Ossie documents of the Apache Ossie
-//! repository's own examples, authored outside this codebase and read in
-//! place from the `ossie` submodule.
+//! repository's own examples, authored outside this codebase (see
+//! `examples/README.md`). `vendor_fixture_tests` imports the Ossie fixtures
+//! of other vendors' converters the same way.
 //!
 //! The pinned numbers reflect what those documents actually declare. Two
 //! recurring skips are deliberate strictness of this importer, not

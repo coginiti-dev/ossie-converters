@@ -61,9 +61,22 @@ pub struct MeasureOut {
     pub expr: String,
     pub aggregation_type: Option<String>,
     pub filter: Option<String>,
+    /// Cumulative measures: the frame, `window` or `grain_to_date`, and the time dimension.
+    pub window: Option<String>,
+    pub grain_to_date: Option<String>,
+    pub time_dimension: Option<String>,
+    pub non_additive: Option<NonAdditiveOut>,
     pub description: Option<String>,
     pub synonyms: Vec<String>,
     pub hidden: bool,
+}
+
+/// A measure's `non_additive` block.
+#[derive(Debug, Clone, Default)]
+pub struct NonAdditiveOut {
+    pub dimension: String,
+    pub window_choice: String,
+    pub window_groupings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -158,8 +171,30 @@ fn render_measure(measure: &MeasureOut) -> Block {
     if let Some(filter) = &measure.filter {
         block = block.add_attribute(("filter", filter.as_str()));
     }
+    if let Some(window) = &measure.window {
+        block = block.add_attribute(("window", window.as_str()));
+    }
+    if let Some(grain_to_date) = &measure.grain_to_date {
+        block = block.add_attribute(("grain_to_date", grain_to_date.as_str()));
+    }
+    if let Some(time_dimension) = &measure.time_dimension {
+        block = block.add_attribute(("time_dimension", time_dimension.as_str()));
+    }
     if measure.hidden {
         block = block.add_attribute(("hidden", true));
+    }
+    if let Some(non_additive) = &measure.non_additive {
+        block = block.add_block(render_non_additive(non_additive));
+    }
+    block.build()
+}
+
+fn render_non_additive(non_additive: &NonAdditiveOut) -> Block {
+    let mut block = Block::builder("non_additive")
+        .add_attribute(("dimension", non_additive.dimension.as_str()))
+        .add_attribute(("window_choice", non_additive.window_choice.as_str()));
+    if !non_additive.window_groupings.is_empty() {
+        block = block.add_attribute(("window_groupings", string_list(&non_additive.window_groupings)));
     }
     block.build()
 }
@@ -201,14 +236,36 @@ mod tests {
                 hidden: true,
                 ..Default::default()
             }],
-            measures: vec![MeasureOut {
-                name: "total".into(),
-                data_type: "decimal".into(),
-                expr: "amount".into(),
-                aggregation_type: Some("sum".into()),
-                filter: Some("amount > 0".into()),
-                ..Default::default()
-            }],
+            measures: vec![
+                MeasureOut {
+                    name: "total".into(),
+                    data_type: "decimal".into(),
+                    expr: "amount".into(),
+                    aggregation_type: Some("sum".into()),
+                    filter: Some("amount > 0".into()),
+                    ..Default::default()
+                },
+                MeasureOut {
+                    name: "total_7d".into(),
+                    data_type: "decimal".into(),
+                    expr: "total".into(),
+                    window: Some("7 days".into()),
+                    time_dimension: Some("order_date".into()),
+                    ..Default::default()
+                },
+                MeasureOut {
+                    name: "last_total".into(),
+                    data_type: "decimal".into(),
+                    expr: "amount".into(),
+                    aggregation_type: Some("sum".into()),
+                    non_additive: Some(NonAdditiveOut {
+                        dimension: "order_date".into(),
+                        window_choice: "last".into(),
+                        window_groupings: vec!["order_id".into()],
+                    }),
+                    ..Default::default()
+                },
+            ],
             relationships: vec![RelationshipOut {
                 name: "customer".into(),
                 join_type: "many_to_one".into(),
@@ -236,6 +293,14 @@ mod tests {
         let measure = parsed_entity.measures.get("total").unwrap();
         assert_eq!(measure.aggregation_type.as_ref().unwrap().value, "sum");
         assert_eq!(measure.filter.as_ref().unwrap().value, "amount > 0");
+        let rolling = parsed_entity.measures.get("total_7d").unwrap();
+        assert_eq!(rolling.window.as_ref().unwrap().value, "7 days");
+        assert_eq!(rolling.time_dimension.as_ref().unwrap().value, "order_date");
+        let last = parsed_entity.measures.get("last_total").unwrap();
+        let block = last.non_additive.as_ref().expect("non_additive block");
+        assert_eq!(block.dimension.as_ref().unwrap().value, "order_date");
+        assert_eq!(block.window_choice.as_ref().unwrap().value, "last");
+        assert_eq!(block.window_groupings[0].value, "order_id");
         let relationship = parsed_entity.relationships.get("customer").unwrap();
         assert_eq!(relationship.join_type.value, "many_to_one");
     }

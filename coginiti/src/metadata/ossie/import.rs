@@ -25,10 +25,10 @@
 use crate::metadata::ossie::extensions::{self, PolicyBlock};
 use crate::metadata::ossie::model::{
     AiContext, Cardinality, Dataset, Expression, Field, Metric, OssieDataType, OssieDialect, Relationship,
-    SemanticModel,
+    SemanticModel, Source, StructuredSource,
 };
 use crate::metadata::ossie::schema::{self, SchemaError, SpecVersion};
-use crate::metadata::ossie::smdl_write::{self, DimensionOut, EntityOut, MeasureOut, RelationshipOut};
+use crate::metadata::ossie::smdl_write::{self, DimensionOut, EntityOut, MeasureOut, NonAdditiveOut, RelationshipOut};
 use crate::metadata::ossie::{codes, Diagnostic, Severity};
 use crate::metadata::{MetadataProvider, MetadataProviderError};
 use crate::parsing_common::sql_expression::parse_expression;
@@ -541,6 +541,36 @@ pub(crate) enum SourceKind {
     /// No source at all. The schema puts no `minLength` on `Dataset.source`
     /// and the smdl loader accepts an empty `query`.
     Empty,
+    /// A structured table source with more name parts than an entity holds.
+    TooManyParts(usize),
+}
+
+/// Classifies a dataset's `source`. A structured table identifier names
+/// database, schema and table outermost first; its parts are names as
+/// stored, so they are kept whole, even when they contain `.`.
+pub(crate) fn source_kind(source: &Source) -> SourceKind {
+    match source {
+        Source::Text(text) => classify_source(text),
+        Source::Structured(StructuredSource::Table { identifier }) => match identifier.as_slice() {
+            [table] => SourceKind::Table {
+                database: None,
+                schema: None,
+                table: table.clone(),
+            },
+            [schema, table] => SourceKind::Table {
+                database: None,
+                schema: Some(schema.clone()),
+                table: table.clone(),
+            },
+            [database, schema, table] => SourceKind::Table {
+                database: Some(database.clone()),
+                schema: Some(schema.clone()),
+                table: table.clone(),
+            },
+            [] => SourceKind::Empty,
+            parts => SourceKind::TooManyParts(parts.len()),
+        },
+    }
 }
 
 /// A source of 1–3 dot-separated identifiers is a table reference;
@@ -630,7 +660,22 @@ fn check_sources(
             {
                 continue;
             }
-            match classify_source(&dataset.source) {
+            match source_kind(&dataset.source) {
+                SourceKind::TooManyParts(parts) => {
+                    let reason = format!(
+                        "dataset '{}' names a table with {parts} name parts; at most 3 \
+                         (database, schema, table) can be imported",
+                        dataset.name
+                    );
+                    let mut failure = ImportFailure::new(ImportFailureStage::SemanticValidation, reason.clone());
+                    failure.failing_dataset = Some(dataset.name.clone());
+                    failure.diagnostics.push(
+                        Diagnostic::new(Severity::Error, codes::SOURCE_NOT_IMPORTABLE, reason)
+                            .with_model(model_scope)
+                            .with_dataset(&dataset.name),
+                    );
+                    return Err(failure);
+                }
                 SourceKind::Empty => {
                     let reason = format!("dataset '{}' has an empty source", dataset.name);
                     let mut failure = ImportFailure::new(ImportFailureStage::SemanticValidation, reason.clone());
@@ -782,29 +827,21 @@ fn translate_model(
     report_untyped_fields(model, model_scope, diagnostics);
     let index = ModelIndex::build(&entities, dialect);
     // Dataset-scoped metrics first: they belong to their dataset, so a
-    // model-scoped metric of the same name is the one that collides.
-    for dataset in &model.datasets {
-        for metric in &dataset.metrics {
-            let first = diagnostics.len();
-            translate_metric(
-                metric,
-                Some(dataset),
-                model_scope,
-                options,
-                &index,
-                &mut entities,
-                counts,
-                diagnostics,
-            );
-            for diagnostic in &mut diagnostics[first..] {
-                diagnostic.dataset.get_or_insert_with(|| dataset.name.clone());
-            }
-        }
-    }
-    for metric in &model.metrics {
+    // model-scoped metric of the same name is the one that collides. A
+    // cumulative measure needs its base measure, which may come later in the
+    // document, so the metrics restoring one are translated last.
+    let scoped = model
+        .datasets
+        .iter()
+        .flat_map(|dataset| dataset.metrics.iter().map(move |metric| (Some(dataset), metric)));
+    let (cumulative, others): (Vec<_>, Vec<_>) = scoped
+        .chain(model.metrics.iter().map(|metric| (None, metric)))
+        .partition(|(_, metric)| restores_cumulative(metric));
+    for (dataset, metric) in others.into_iter().chain(cumulative) {
+        let first = diagnostics.len();
         translate_metric(
             metric,
-            None,
+            dataset,
             model_scope,
             options,
             &index,
@@ -812,9 +849,21 @@ fn translate_model(
             counts,
             diagnostics,
         );
+        if let Some(dataset) = dataset {
+            for diagnostic in &mut diagnostics[first..] {
+                diagnostic.dataset.get_or_insert_with(|| dataset.name.clone());
+            }
+        }
     }
 
     entities
+}
+
+/// Whether a metric carries the COGINITI `cumulative` key.
+fn restores_cumulative(metric: &Metric) -> bool {
+    extensions::scan(&metric.nonportable_extensions)
+        .coginiti
+        .is_some_and(|coginiti| coginiti.cumulative.is_some())
 }
 
 /// A `0.1.1` document carries no `datatype`, so everything is typed `text`, a
@@ -917,13 +966,15 @@ fn translate_dataset(
         entity.csl_package = Some(csl.package.clone());
         entity.csl_block = Some(csl.block.clone());
     } else {
-        match classify_source(&dataset.source) {
+        match source_kind(&dataset.source) {
             SourceKind::Table { schema, table, .. } => {
                 entity.schema_name = schema;
                 entity.table_name = Some(table);
             }
             SourceKind::Query(query) => entity.query = Some(query),
-            SourceKind::Empty => unreachable!("empty source rejected in check_sources"),
+            SourceKind::Empty | SourceKind::TooManyParts(_) => {
+                unreachable!("source rejected in check_sources")
+            }
         }
     }
 
@@ -1544,28 +1595,61 @@ fn translate_metric(
         return;
     };
 
+    if let Some(dataset) = scope {
+        if let Some(entity) = coginiti.entity.as_deref().filter(|entity| *entity != dataset.name) {
+            diagnostics.push(
+                Diagnostic::new(
+                    Severity::Warning,
+                    codes::MALFORMED_COGINITI_EXTENSION,
+                    format!(
+                        "metric '{}': COGINITI extension entity '{entity}' is not the dataset that \
+                             declares the metric and was ignored",
+                        metric.name
+                    ),
+                )
+                .with_model(model_scope)
+                .with_item(&metric.name),
+            );
+        }
+        coginiti.entity = Some(dataset.name.clone());
+    }
+
+    // A cumulative definition stashed by our exporter restores the measure;
+    // its metric SQL is a window, which the aggregate path below skips. Ahead
+    // of the qualification, so a window the platform's dialect does not parse
+    // still restores.
+    if let Some(cumulative) = coginiti.cumulative.as_ref() {
+        match restore_cumulative_measure(
+            metric,
+            cumulative,
+            &coginiti,
+            model_scope,
+            entities,
+            counts,
+            diagnostics,
+        ) {
+            Ok(()) => return,
+            Err(reason) => diagnostics.push(
+                Diagnostic::new(
+                    Severity::Warning,
+                    codes::MALFORMED_COGINITI_EXTENSION,
+                    format!(
+                        "metric '{}': COGINITI extension cumulative was ignored: {reason}",
+                        metric.name
+                    ),
+                )
+                .with_model(model_scope)
+                .with_item(&metric.name),
+            ),
+        }
+    }
+
     // A dataset-scoped metric is a model-scoped one anchored on its dataset,
     // its expression qualified with the dataset name.
     let qualified;
     let expr = match scope {
         None => expr,
         Some(dataset) => {
-            if let Some(entity) = coginiti.entity.as_deref().filter(|entity| *entity != dataset.name) {
-                diagnostics.push(
-                    Diagnostic::new(
-                        Severity::Warning,
-                        codes::MALFORMED_COGINITI_EXTENSION,
-                        format!(
-                            "metric '{}': COGINITI extension entity '{entity}' is not the dataset that \
-                             declares the metric and was ignored",
-                            metric.name
-                        ),
-                    )
-                    .with_model(model_scope)
-                    .with_item(&metric.name),
-                );
-            }
-            coginiti.entity = Some(dataset.name.clone());
             let entity = entities.get(&dataset.name).expect("every dataset became an entity");
             match qualify_dataset_expression(expr, dataset, entity, dialect) {
                 Ok(sql) => {
@@ -1781,6 +1865,32 @@ fn translate_metric(
         (stashed, None) => stashed,
     };
 
+    // An unusable block degrades to the plain aggregate the metric SQL says.
+    let non_additive = match coginiti
+        .non_additive
+        .as_ref()
+        .map(|block| restore_non_additive(block, entity))
+    {
+        None => None,
+        Some(Ok(block)) => Some(block),
+        Some(Err(reason)) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    Severity::Warning,
+                    codes::MALFORMED_COGINITI_EXTENSION,
+                    format!(
+                        "metric '{}': COGINITI extension non_additive was ignored: {reason}; the plain aggregate \
+                         was imported",
+                        metric.name
+                    ),
+                )
+                .with_model(model_scope)
+                .with_item(&metric.name),
+            );
+            None
+        }
+    };
+
     entity.measures.push(MeasureOut {
         name,
         label: coginiti.label.clone(),
@@ -1788,9 +1898,11 @@ fn translate_metric(
         expr,
         aggregation_type: Some(parsed.aggregation_type.to_string()),
         filter,
+        non_additive,
         description: metric.description.clone(),
         synonyms,
         hidden: coginiti.hidden.unwrap_or(false),
+        ..Default::default()
     });
 }
 
@@ -2063,6 +2175,7 @@ fn import_composite_metric(
                 description: None,
                 synonyms: Vec::new(),
                 hidden: true,
+                ..Default::default()
             });
     }
     let synonyms = take_synonyms(
@@ -2086,6 +2199,7 @@ fn import_composite_metric(
             description: metric.description.clone(),
             synonyms,
             hidden: coginiti.hidden.unwrap_or(false),
+            ..Default::default()
         });
     diagnostics.push(
         Diagnostic::new(
@@ -2212,6 +2326,161 @@ fn restore_derived_measure(
         ));
     }
 
+    let shape = MeasureOut {
+        expr: derived_expr.to_string(),
+        ..Default::default()
+    };
+    push_restored_measure(
+        metric,
+        coginiti,
+        anchor,
+        shape,
+        model_scope,
+        entities,
+        counts,
+        diagnostics,
+    );
+    Ok(())
+}
+
+/// Restore a cumulative measure from the `cumulative` / `entity` keys of the
+/// COGINITI extension. `Err` means the stash is unusable and says why; the
+/// caller then treats the metric as any other. The loader refuses a cumulative
+/// measure without a sum or count base, over a non-additive base or without a
+/// date time dimension, so the restore checks them in the entity as imported.
+/// The metrics carrying this key are translated last, after any base declared
+/// later in the document.
+#[allow(clippy::too_many_arguments)]
+fn restore_cumulative_measure(
+    metric: &Metric,
+    cumulative: &extensions::CumulativeRef,
+    coginiti: &extensions::CoginitiExtension,
+    model_scope: Option<&str>,
+    entities: &mut IndexMap<String, EntityOut>,
+    counts: &mut ImportCounts,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), String> {
+    let anchor = coginiti.entity.as_deref().ok_or("no entity is named")?;
+    let entity = entities
+        .get(anchor)
+        .ok_or_else(|| format!("entity '{anchor}' is not a dataset of this semantic model"))?;
+    let base = entity.measures.iter().find(|measure| measure.name == cumulative.base);
+    match base {
+        None => {
+            return Err(format!(
+                "base measure '{}' is not a measure of entity '{anchor}'",
+                cumulative.base
+            ))
+        }
+        Some(base) if base.non_additive.is_some() => {
+            return Err(format!("base measure '{}' is non-additive", cumulative.base))
+        }
+        Some(base) if matches!(base.aggregation_type.as_deref(), Some("sum" | "count")) => {}
+        Some(_) => return Err(format!("base measure '{}' does not use sum or count", cumulative.base)),
+    }
+    let time = entity
+        .dimensions
+        .iter()
+        .find(|dimension| dimension.name == cumulative.time_dimension);
+    match time.map(|dimension| dimension.data_type.as_str()) {
+        None => {
+            return Err(format!(
+                "time dimension '{}' is not a dimension of entity '{anchor}'",
+                cumulative.time_dimension
+            ))
+        }
+        Some("date" | "datetime") => {}
+        Some(_) => {
+            return Err(format!(
+                "time dimension '{}' is not a date or datetime",
+                cumulative.time_dimension
+            ))
+        }
+    }
+    match (&cumulative.window, &cumulative.grain_to_date) {
+        (Some(window), None) => {
+            crate::metadata::layer_loader::parse_cumulative_window(window)?;
+        }
+        (None, Some(grain)) => {
+            grain.parse::<crate::metadata::CumulativeGrain>()?;
+        }
+        _ => return Err("exactly one of window and grain_to_date must be set".into()),
+    }
+
+    let shape = MeasureOut {
+        expr: cumulative.base.clone(),
+        window: cumulative.window.clone(),
+        grain_to_date: cumulative.grain_to_date.clone(),
+        time_dimension: Some(cumulative.time_dimension.clone()),
+        ..Default::default()
+    };
+    push_restored_measure(
+        metric,
+        coginiti,
+        anchor,
+        shape,
+        model_scope,
+        entities,
+        counts,
+        diagnostics,
+    );
+    Ok(())
+}
+
+/// The `non_additive` block of the COGINITI extension, checked against the
+/// entity as imported: the loader would refuse the whole import over a bad
+/// block. `Err` says why the block is unusable.
+fn restore_non_additive(block: &extensions::NonAdditiveRef, entity: &EntityOut) -> Result<NonAdditiveOut, String> {
+    let find = |name: &str| entity.dimensions.iter().find(|dimension| dimension.name == name);
+    match find(&block.dimension).map(|dimension| dimension.data_type.as_str()) {
+        None => {
+            return Err(format!(
+                "dimension '{}' is not a dimension of entity '{}'",
+                block.dimension, entity.name
+            ))
+        }
+        Some("date" | "datetime") => {}
+        Some(_) => return Err(format!("dimension '{}' is not a date or datetime", block.dimension)),
+    }
+    let window_choice = block.window_choice.parse::<crate::metadata::WindowChoice>()?;
+    let mut window_groupings: Vec<String> = Vec::new();
+    for grouping in &block.window_groupings {
+        if find(grouping).is_none() {
+            return Err(format!(
+                "window_groupings '{grouping}' is not a dimension of entity '{}'",
+                entity.name
+            ));
+        }
+        if *grouping == block.dimension {
+            return Err(format!("window_groupings cannot include the dimension '{grouping}'"));
+        }
+        if window_groupings.contains(grouping) {
+            return Err(format!("window_groupings lists '{grouping}' twice"));
+        }
+        window_groupings.push(grouping.clone());
+    }
+    Ok(NonAdditiveOut {
+        dimension: block.dimension.clone(),
+        window_choice: window_choice.as_str().to_string(),
+        window_groupings,
+    })
+}
+
+/// Add a measure restored from the COGINITI extension to entity `anchor`,
+/// with the metric's name, label, type, description, synonyms and hidden flag
+/// over the `shape` the restore built. A field of that name already in the
+/// entity skips the metric instead.
+#[allow(clippy::too_many_arguments)]
+fn push_restored_measure(
+    metric: &Metric,
+    coginiti: &extensions::CoginitiExtension,
+    anchor: &str,
+    shape: MeasureOut,
+    model_scope: Option<&str>,
+    entities: &mut IndexMap<String, EntityOut>,
+    counts: &mut ImportCounts,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let name = restored_name(
         coginiti.original_name.as_deref(),
         &metric.name,
@@ -2219,7 +2488,7 @@ fn restore_derived_measure(
         model_scope,
         diagnostics,
     );
-    let entity = entities.get_mut(anchor).expect("anchor checked above");
+    let entity = entities.get_mut(anchor).expect("the restore checked the anchor");
     if entity.dimensions.iter().any(|d| d.name == name) || entity.measures.iter().any(|m| m.name == name) {
         counts.skipped_metric_count += 1;
         diagnostics.push(
@@ -2234,7 +2503,7 @@ fn restore_derived_measure(
             .with_model(model_scope)
             .with_item(&metric.name),
         );
-        return Ok(());
+        return;
     }
     let synonyms = take_synonyms(
         metric.ai_context.as_ref(),
@@ -2247,14 +2516,11 @@ fn restore_derived_measure(
         name,
         label: coginiti.label.clone(),
         data_type: map_datatype(metric.datatype).to_string(),
-        expr: derived_expr.to_string(),
-        aggregation_type: None,
-        filter: None,
         description: metric.description.clone(),
         synonyms,
         hidden: coginiti.hidden.unwrap_or(false),
+        ..shape
     });
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3612,6 +3878,90 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_structured_table_source_keeps_each_name_part_whole() {
+        // (identifier, schema_name, table_name); a part may hold `.` or a space
+        let cases: [(Value, Option<&str>, &str); 4] = [
+            (json!(["orders"]), None, "orders"),
+            (json!(["sales.eu", "My Orders"]), Some("sales.eu"), "My Orders"),
+            (json!(["analytics", "public", "orders"]), Some("public"), "orders"),
+            (json!(["ANALYTICS", "public", "orders.v2"]), Some("public"), "orders.v2"),
+        ];
+        for (identifier, schema, table) in cases {
+            let mut doc = sales_document();
+            doc["datasets"][0]["source"] = json!({"kind": "table", "identifier": identifier});
+            let success = run_ok(&doc);
+            let content = &success.files[0].content;
+            assert!(
+                content.contains(&format!("table_name = \"{table}\"")),
+                "{identifier}: {content}"
+            );
+            match schema {
+                Some(schema) => assert!(content.contains(&format!("schema_name = \"{schema}\"")), "{content}"),
+                None => assert!(!content.contains("schema_name"), "{content}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_structured_table_source_is_checked_and_refused_like_a_string_one() {
+        let mut doc = sales_document();
+        doc["datasets"][0]["source"] = json!({"kind": "table", "identifier": ["other_db", "public", "orders"]});
+        let failure = run(&doc).expect_err("database mismatch");
+        assert_eq!(failure.stage, ImportFailureStage::DatabaseMismatch);
+
+        doc["datasets"][0]["source"] = json!({"kind": "table", "identifier": ["a", "b", "c", "d"]});
+        let failure = run(&doc).expect_err("four parts");
+        assert_eq!(failure.stage, ImportFailureStage::SemanticValidation);
+        assert!(failure
+            .diagnostics
+            .iter()
+            .any(|d| d.code == codes::SOURCE_NOT_IMPORTABLE));
+
+        // an unknown project database is a warning, as for a string source
+        doc["datasets"][0]["source"] = json!({"kind": "table", "identifier": ["other_db", "public", "orders"]});
+        let opts = ImportOptions {
+            database: None,
+            platform: "snowflake".into(),
+            existing_files: Vec::new(),
+        };
+        let success = import(&serde_json::to_vec(&doc).unwrap(), &opts).unwrap();
+        assert!(success.diagnostics.iter().any(|d| d.code == codes::DATABASE_UNVERIFIED));
+
+        // a usable csl ref exempts the source; an unusable one falls back to it
+        for (block, refused) in [("orders", false), ("", true)] {
+            doc["datasets"][0]["source"] = json!({"kind": "table", "identifier": ["a", "b", "c", "d"]});
+            doc["datasets"][0]["nonportable_extensions"] = json!([{
+                "vendor_name": "COGINITI",
+                "data": {"v": 1, "csl": {"package": "pkg/analytics", "block": block}}
+            }]);
+            let outcome = run(&doc);
+            assert_eq!(outcome.is_err(), refused, "block '{block}'");
+            if let Err(failure) = outcome {
+                assert!(failure
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == codes::SOURCE_NOT_IMPORTABLE));
+            }
+        }
+        doc["datasets"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("nonportable_extensions");
+
+        // the schema knows only `table`, and needs a non-empty identifier
+        for source in [
+            json!({"kind": "view", "identifier": ["orders"]}),
+            json!({"kind": "table", "identifier": []}),
+            json!({"kind": "table", "identifier": "orders"}),
+            json!({"identifier": ["orders"]}),
+        ] {
+            doc["datasets"][0]["source"] = source.clone();
+            let failure = run(&doc).expect_err("schema violation");
+            assert_eq!(failure.stage, ImportFailureStage::SchemaValidation, "{source}");
+        }
+    }
+
+    #[test]
     fn a_stored_join_type_decides_the_host_by_its_meaning_not_its_spelling() {
         for spelling in ["one_to_many", "one-to-many", "ONE_TO_MANY", "onetomany"] {
             let mut doc = sales_document();
@@ -4362,6 +4712,183 @@ pub(crate) mod tests {
         assert!(block.contains("expr = \"revenue / NULLIF(order_count, 0)\""), "{block}");
         assert!(!block.contains("aggregation_type"), "{block}");
         assert!(block.contains("type = \"decimal\""), "{block}");
+    }
+
+    #[test]
+    fn an_unusable_cumulative_stash_is_reported_and_the_window_metric_is_skipped() {
+        let window = "SUM(SUM(orders.amount)) OVER (PARTITION BY DATE_TRUNC('month', orders.order_date) \
+                      ORDER BY orders.order_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
+        let mut order_date = ansi_field("order_date", "order_date");
+        order_date["datatype"] = json!("Date");
+        let datasets = json!([{
+            "name": "orders",
+            "source": "analytics.public.orders",
+            "fields": [ansi_field("amount", "amount"), ansi_field("id", "id"), order_date]
+        }]);
+        let cases = [
+            (
+                r#"{"base":"ghost","grain_to_date":"month","time_dimension":"order_date"}"#,
+                "base measure 'ghost' is not a measure of entity 'orders'",
+            ),
+            (
+                r#"{"base":"avg_amount","grain_to_date":"month","time_dimension":"order_date"}"#,
+                "base measure 'avg_amount' does not use sum or count",
+            ),
+            (
+                r#"{"base":"last_revenue","grain_to_date":"month","time_dimension":"order_date"}"#,
+                "base measure 'last_revenue' is non-additive",
+            ),
+            (
+                r#"{"base":"revenue","grain_to_date":"month","time_dimension":"shipped"}"#,
+                "time dimension 'shipped' is not a dimension of entity 'orders'",
+            ),
+            (
+                r#"{"base":"revenue","grain_to_date":"month","time_dimension":"id"}"#,
+                "time dimension 'id' is not a date or datetime",
+            ),
+            (
+                r#"{"base":"revenue","window":"3 days","grain_to_date":"month","time_dimension":"order_date"}"#,
+                "exactly one of window and grain_to_date must be set",
+            ),
+            (
+                r#"{"base":"revenue","window":"3 fortnights","time_dimension":"order_date"}"#,
+                "window unit must be day, week, month, quarter, or year",
+            ),
+            (
+                r#"{"base":"revenue","grain_to_date":"decade","time_dimension":"order_date"}"#,
+                "grain_to_date",
+            ),
+        ];
+        for (cumulative, reason) in cases {
+            let doc = document(
+                datasets.clone(),
+                json!([]),
+                json!([
+                    with_coginiti(
+                        ansi_metric("revenue_mtd", window),
+                        &format!(r#"{{"v":1,"cumulative":{cumulative},"entity":"orders"}}"#),
+                    ),
+                    ansi_metric("revenue", "SUM(orders.amount)"),
+                    ansi_metric("avg_amount", "AVG(orders.amount)"),
+                    with_coginiti(
+                        ansi_metric("last_revenue", "SUM(orders.amount)"),
+                        r#"{"v":1,"non_additive":{"dimension":"order_date","window_choice":"last"},"entity":"orders"}"#,
+                    ),
+                ]),
+            );
+
+            let success = run_ok(&doc);
+
+            let warning = success
+                .diagnostics
+                .iter()
+                .find(|d| d.code == codes::MALFORMED_COGINITI_EXTENSION)
+                .unwrap_or_else(|| panic!("stash not reported for {cumulative}"));
+            assert!(warning.message.contains(reason), "{cumulative}: {}", warning.message);
+            assert!(
+                success
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == codes::METRIC_NOT_IMPORTABLE && d.item.as_deref() == Some("revenue_mtd")),
+                "{cumulative}: {:#?}",
+                success.diagnostics
+            );
+            assert_eq!(success.counts.skipped_metric_count, 1, "{cumulative}");
+            assert_eq!(success.counts.measure_count, 3, "{cumulative}");
+        }
+    }
+
+    #[test]
+    fn an_unusable_non_additive_stash_is_reported_and_the_plain_aggregate_imported() {
+        let mut balance_date = ansi_field("balance_date", "balance_date");
+        balance_date["datatype"] = json!("Date");
+        let datasets = json!([{
+            "name": "accounts",
+            "source": "analytics.public.account_balances",
+            "fields": [ansi_field("balance", "balance"), ansi_field("account_id", "account_id"), balance_date]
+        }]);
+        let cases = [
+            (
+                r#"{"dimension":"ghost","window_choice":"last"}"#,
+                "dimension 'ghost' is not a dimension of entity 'accounts'",
+            ),
+            (
+                r#"{"dimension":"account_id","window_choice":"last"}"#,
+                "dimension 'account_id' is not a date or datetime",
+            ),
+            (
+                r#"{"dimension":"balance_date","window_choice":"latest"}"#,
+                "window_choice must be first or last",
+            ),
+            (
+                r#"{"dimension":"balance_date","window_choice":"last","window_groupings":["ghost"]}"#,
+                "window_groupings 'ghost' is not a dimension of entity 'accounts'",
+            ),
+            (
+                r#"{"dimension":"balance_date","window_choice":"last","window_groupings":["balance_date"]}"#,
+                "window_groupings cannot include the dimension 'balance_date'",
+            ),
+            (
+                r#"{"dimension":"balance_date","window_choice":"last","window_groupings":["account_id","account_id"]}"#,
+                "window_groupings lists 'account_id' twice",
+            ),
+        ];
+        for (non_additive, reason) in cases {
+            let doc = document(
+                datasets.clone(),
+                json!([]),
+                json!([with_coginiti(
+                    ansi_metric("ending_balance", "SUM(accounts.balance)"),
+                    &format!(r#"{{"v":1,"non_additive":{non_additive},"entity":"accounts"}}"#),
+                )]),
+            );
+
+            let success = run_ok(&doc);
+
+            let warning = success
+                .diagnostics
+                .iter()
+                .find(|d| d.code == codes::MALFORMED_COGINITI_EXTENSION)
+                .unwrap_or_else(|| panic!("stash not reported for {non_additive}"));
+            assert!(warning.message.contains(reason), "{non_additive}: {}", warning.message);
+            assert_eq!(success.counts.measure_count, 1, "{non_additive}");
+            let block = measure_block(&success.files[0].content, "ending_balance");
+            assert!(block.contains("aggregation_type = \"sum\""), "{non_additive}: {block}");
+            assert!(!block.contains("non_additive"), "{non_additive}: {block}");
+        }
+    }
+
+    #[test]
+    fn a_non_additive_stash_restores_the_block_with_its_choice_in_lowercase() {
+        let mut balance_date = ansi_field("balance_date", "balance_date");
+        balance_date["datatype"] = json!("Date");
+        let doc = document(
+            json!([{
+                "name": "accounts",
+                "source": "analytics.public.account_balances",
+                "fields": [ansi_field("balance", "balance"), ansi_field("account_id", "account_id"), balance_date]
+            }]),
+            json!([]),
+            json!([with_coginiti(
+                ansi_metric("ending_balance", "SUM(accounts.balance)"),
+                r#"{"v":1,"non_additive":{"dimension":"balance_date","window_choice":"Last","window_groupings":["account_id"]},"entity":"accounts"}"#,
+            )]),
+        );
+
+        let success = run_ok(&doc);
+
+        assert!(!success
+            .diagnostics
+            .iter()
+            .any(|d| d.code == codes::MALFORMED_COGINITI_EXTENSION));
+        let block = measure_block(&success.files[0].content, "ending_balance");
+        assert!(block.contains("window_choice = \"last\""), "{block}");
+        // hcl-rs writes one array item per line.
+        let groupings = block.split("window_groupings = [").nth(1).map(str::trim_start);
+        assert!(
+            groupings.is_some_and(|rest| rest.starts_with("\"account_id\"")),
+            "{block}"
+        );
     }
 
     #[test]

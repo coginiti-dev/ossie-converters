@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::metadata::SourceMap;
 use std::error::Error;
 
 /// Result type for MetadataProvider operations
@@ -37,7 +38,7 @@ pub enum MetadataProviderError {
         file: String,
         source: Box<dyn Error + Send + Sync>,
         span: Option<crate::metadata::Span>,
-        diagnostic: Option<String>,
+        diagnostic: Option<SourceDiagnostic>,
     },
 
     #[error("Duplicate entity '{name}' found in files: {files:?}")]
@@ -57,7 +58,7 @@ pub enum MetadataProviderError {
         file: String,
         message: String,
         span: Option<crate::metadata::Span>,
-        diagnostic: Option<String>,
+        diagnostic: Option<SourceDiagnostic>,
     },
 
     #[error("Invalid tenancy policy in {file}: {message}")]
@@ -65,7 +66,7 @@ pub enum MetadataProviderError {
         file: String,
         message: String,
         span: Option<crate::metadata::Span>,
-        diagnostic: Option<String>,
+        diagnostic: Option<SourceDiagnostic>,
     },
 
     #[error("Invalid domain definition in {file}: {message}")]
@@ -73,7 +74,7 @@ pub enum MetadataProviderError {
         file: String,
         message: String,
         span: Option<crate::metadata::Span>,
-        diagnostic: Option<String>,
+        diagnostic: Option<SourceDiagnostic>,
     },
 
     #[error("Invalid connection parameter in {file}: {message}")]
@@ -81,7 +82,7 @@ pub enum MetadataProviderError {
         file: String,
         message: String,
         span: Option<crate::metadata::Span>,
-        diagnostic: Option<String>,
+        diagnostic: Option<SourceDiagnostic>,
     },
 
     #[error("IO error: {0}")]
@@ -116,9 +117,32 @@ impl MetadataProviderError {
             | MetadataProviderError::InvalidEntityDefinition { diagnostic, .. }
             | MetadataProviderError::InvalidTenancyPolicy { diagnostic, .. }
             | MetadataProviderError::InvalidDomainDefinition { diagnostic, .. }
-            | MetadataProviderError::InvalidConnectionParameter { diagnostic, .. } => diagnostic.as_deref(),
+            | MetadataProviderError::InvalidConnectionParameter { diagnostic, .. } => {
+                diagnostic.as_ref().map(|diagnostic| diagnostic.rendered.as_str())
+            }
             _ => None,
         }
+    }
+}
+
+/// Where a load error points, resolved while the layer's files are at hand:
+/// a span alone means nothing once the `SourceMap` is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceDiagnostic {
+    /// `path:line:column` of the offending token.
+    pub position: String,
+    /// The position and message, then the source line with a caret under the token.
+    pub rendered: String,
+}
+
+impl SourceDiagnostic {
+    /// `None` when `span` lies outside `source_map`.
+    pub(super) fn at(source_map: &SourceMap, span: crate::metadata::Span, message: &str) -> Option<Self> {
+        let start = source_map.lookup(span.start)?;
+        Some(Self {
+            position: format!("{}:{}:{}", start.file, start.line, start.column),
+            rendered: source_map.render_annotated(span, message),
+        })
     }
 }
 

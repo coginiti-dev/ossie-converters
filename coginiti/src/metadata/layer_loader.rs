@@ -20,10 +20,11 @@
 //! connection parameters and tenancy. Pure: it takes the file contents and
 //! reads no files, calls no host and caches nothing.
 
-use super::provider::{MetadataProvider, MetadataProviderError, MetadataProviderResult};
+use super::provider::{MetadataProvider, MetadataProviderError, MetadataProviderResult, SourceDiagnostic};
 use crate::metadata::connection_reference::{
     connection_reference_name, connection_references, is_connection_parameter_name, with_neutral_connection_references,
 };
+use crate::metadata::non_additive::resolve_non_additive;
 use crate::metadata::smdl::*;
 use crate::metadata::types::*;
 use crate::metadata::SourceMap;
@@ -72,7 +73,7 @@ impl ParsedLayer {
                     file: file_name.to_string(),
                     source: Box::new(e),
                     span,
-                    diagnostic: span.map(|span| source_map.render_annotated(span, &message)),
+                    diagnostic: span.and_then(|span| SourceDiagnostic::at(&source_map, span, &message)),
                 }
             })?;
 
@@ -501,9 +502,19 @@ impl MetadataProvider {
                     diagnostic: None,
                 })?;
 
+            let kind = resolve_measure_kind(
+                name,
+                measure_name,
+                smdl_measure,
+                aggregation_type,
+                smdl_entity.time_dimension.as_ref(),
+                &dimensions,
+                file_name,
+            )?;
+
             // Derived measures (no aggregation_type) cannot have filters.
             // Filters should be applied to the referenced measures instead.
-            if aggregation_type.is_none() && smdl_measure.filter.is_some() {
+            if matches!(kind, MeasureKind::Derived) && smdl_measure.filter.is_some() {
                 return Err(MetadataProviderError::InvalidEntityDefinition {
                     file: file_name.to_string(),
                     message: format!(
@@ -522,7 +533,7 @@ impl MetadataProvider {
                 synonyms,
                 data_type,
                 expr: smdl_measure.expr.value.clone(),
-                aggregation_type,
+                kind,
                 description: smdl_measure.description.as_ref().map(|s| s.value.clone()),
                 hidden: smdl_measure.hidden.as_ref().map(|s| s.value).unwrap_or(false),
                 filter: smdl_measure.filter.as_ref().map(|s| s.value.clone()),
@@ -536,8 +547,37 @@ impl MetadataProvider {
                     synonyms: smdl_measure.synonyms.iter().map(|s| s.span).collect(),
                     hidden: smdl_measure.hidden.as_ref().map(|s| s.span),
                     filter: smdl_measure.filter.as_ref().map(|s| s.span),
+                    window: smdl_measure.window.as_ref().map(|s| s.span),
+                    grain_to_date: smdl_measure.grain_to_date.as_ref().map(|s| s.span),
+                    time_dimension: smdl_measure.time_dimension.as_ref().map(|s| s.span),
+                    non_additive: smdl_measure.non_additive.as_ref().map(|block| NonAdditiveSpans {
+                        def: Some(block.def_span),
+                        dimension: block.dimension.as_ref().map(|s| s.span),
+                        window_choice: block.window_choice.as_ref().map(|s| s.span),
+                        window_groupings: block.window_groupings.iter().map(|s| s.span).collect(),
+                    }),
                 },
             });
+        }
+
+        // A base may come later in the file, so bases are checked once every measure is converted.
+        for measure in &measures {
+            let MeasureKind::Cumulative(cumulative) = &measure.kind else {
+                continue;
+            };
+            let error = |message: &str| measure_error(file_name, name, &measure.name, measure.spans.expr, message);
+            let base = measures.iter().find(|candidate| candidate.name == cumulative.base);
+            // Matched on the kind, not aggregation_type(), which a non-additive base also has.
+            match base.map(|base| &base.kind) {
+                Some(MeasureKind::Simple(AggregationType::Sum | AggregationType::Count)) => {}
+                Some(MeasureKind::Simple(_)) => return Err(error("cumulative base measure must use sum or count")),
+                Some(MeasureKind::NonAdditive(_)) => {
+                    return Err(error("cumulative base measure cannot be non-additive"));
+                }
+                Some(MeasureKind::Derived | MeasureKind::Cumulative(_)) | None => {
+                    return Err(error("expr must name a simple base measure in the same entity"));
+                }
+            }
         }
 
         // Validate no dimension/measure name collisions
@@ -641,6 +681,7 @@ impl MetadataProvider {
             synonyms: entity_synonyms,
             source,
             primary_key,
+            time_dimension: smdl_entity.time_dimension.as_ref().map(|s| s.value.clone()),
             dimensions,
             measures,
             relationships,
@@ -655,6 +696,7 @@ impl MetadataProvider {
                 description: smdl_entity.description.as_ref().map(|s| s.span),
                 synonyms: smdl_entity.synonyms.iter().map(|s| s.span).collect(),
                 primary_key: smdl_entity.primary_key.iter().map(|s| s.span).collect(),
+                time_dimension: smdl_entity.time_dimension.as_ref().map(|s| s.span),
             },
         })
     }
@@ -1765,6 +1807,119 @@ pub(super) fn file_name_for_span(source_map: &SourceMap, span: Option<crate::met
         .unwrap_or_else(|| "<unknown>".to_string())
 }
 
+/// Resolves how a measure is computed: cumulative with window or grain_to_date,
+/// non-additive with a non_additive block, else simple with aggregation_type,
+/// else derived. The caller checks the cumulative base once every measure is
+/// converted.
+fn resolve_measure_kind(
+    entity: &str,
+    measure: &str,
+    smdl_measure: &SmdlMeasure,
+    aggregation_type: Option<AggregationType>,
+    entity_time_dimension: Option<&crate::metadata::Spanned<String>>,
+    dimensions: &[Dimension],
+    file_name: &str,
+) -> MetadataProviderResult<MeasureKind> {
+    let error = |span, message: &str| measure_error(file_name, entity, measure, Some(span), message);
+    if let Some(block) = &smdl_measure.non_additive {
+        if smdl_measure.window.is_some() || smdl_measure.grain_to_date.is_some() {
+            return Err(error(
+                block.def_span,
+                "non_additive cannot be combined with window or grain_to_date",
+            ));
+        }
+    }
+    let frame = match (&smdl_measure.window, &smdl_measure.grain_to_date) {
+        (None, None) => {
+            if let Some(time) = &smdl_measure.time_dimension {
+                return Err(error(time.span, "time_dimension requires window or grain_to_date"));
+            }
+            let Some(block) = &smdl_measure.non_additive else {
+                return Ok(aggregation_type.map_or(MeasureKind::Derived, MeasureKind::Simple));
+            };
+            // Without aggregation_type the measure is derived, even when expr holds an aggregate.
+            let Some(aggregation) = aggregation_type else {
+                return Err(error(
+                    block.def_span,
+                    "non_additive needs aggregation_type; for an aggregate written in expr, \
+                     such as SUM(balance), set aggregation_type = \"custom\"",
+                ));
+            };
+            return resolve_non_additive(block, aggregation, entity_time_dimension, dimensions)
+                .map(MeasureKind::NonAdditive)
+                .map_err(|(span, message)| error(span, &message));
+        }
+        (Some(window), None) => parse_cumulative_window(&window.value).map_err(|reason| error(window.span, &reason))?,
+        (None, Some(grain)) => {
+            CumulativeFrame::ToDate(grain.value.parse().map_err(|reason| error(grain.span, reason))?)
+        }
+        (Some(window), Some(_)) => return Err(error(window.span, "window and grain_to_date are mutually exclusive")),
+    };
+    if aggregation_type.is_some() || smdl_measure.filter.is_some() {
+        return Err(error(
+            smdl_measure.def_span,
+            "cumulative measures cannot declare aggregation_type or filter",
+        ));
+    }
+    let Some(time) = smdl_measure.time_dimension.as_ref().or(entity_time_dimension) else {
+        return Err(error(
+            smdl_measure.def_span,
+            "add time_dimension to this measure or its entity",
+        ));
+    };
+    let Some(dimension) = dimensions.iter().find(|dimension| dimension.name == time.value) else {
+        return Err(error(
+            time.span,
+            &format!("time_dimension '{}' is not a dimension", time.value),
+        ));
+    };
+    if !matches!(dimension.data_type, DataType::Date | DataType::Datetime) {
+        return Err(error(
+            time.span,
+            &format!("time_dimension '{}' must have type date or datetime", time.value),
+        ));
+    }
+    Ok(MeasureKind::Cumulative(CumulativeMeasure {
+        base: smdl_measure.expr.value.trim().to_string(),
+        frame,
+        time_dimension: time.value.clone(),
+    }))
+}
+
+/// An entity error on one measure: `measure 'entity.measure': {message}`.
+fn measure_error(
+    file_name: &str,
+    entity: &str,
+    measure: &str,
+    span: Option<crate::metadata::Span>,
+    message: &str,
+) -> MetadataProviderError {
+    MetadataProviderError::InvalidEntityDefinition {
+        file: file_name.to_string(),
+        message: format!("measure '{entity}.{measure}': {message}"),
+        span,
+        diagnostic: None,
+    }
+}
+
+pub(crate) fn parse_cumulative_window(value: &str) -> Result<CumulativeFrame, String> {
+    let words: Vec<_> = value.split_whitespace().collect();
+    if words.len() != 2 {
+        return Err("window must be a positive duration such as '7 days'".into());
+    }
+    let count = words[0]
+        .parse::<u32>()
+        .map_err(|_| "window duration must be a positive integer")?;
+    if count == 0 {
+        return Err("window duration must be greater than zero".into());
+    }
+    let unit = words[1].parse::<CumulativeUnit>()?;
+    if unit.months_days(count).is_none() {
+        return Err("window duration is too large".into());
+    }
+    Ok(CumulativeFrame::Rolling { count, unit })
+}
+
 pub(super) fn validate_synonyms(
     synonyms: &[crate::metadata::Spanned<String>],
     object_label: &str,
@@ -1812,7 +1967,7 @@ pub(super) fn annotate_error(mut err: MetadataProviderError, source_map: &Source
         | MetadataProviderError::InvalidDomainDefinition { span, diagnostic, .. }
         | MetadataProviderError::InvalidConnectionParameter { span, diagnostic, .. } => {
             if diagnostic.is_none() {
-                *diagnostic = span.map(|span| source_map.render_annotated(span, &message));
+                *diagnostic = span.and_then(|span| SourceDiagnostic::at(source_map, span, &message));
             }
         }
         _ => {}

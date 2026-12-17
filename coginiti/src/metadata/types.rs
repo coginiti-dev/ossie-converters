@@ -121,7 +121,7 @@ impl Metadata {
     /// Find a measure within an entity
     pub fn find_measure(&self, entity_name: &str, field_name: &str) -> Option<&Measure> {
         self.find_entity(entity_name)
-            .and_then(|entity| entity.measures.iter().find(|m| m.name == field_name))
+            .and_then(|entity| entity.find_measure(field_name))
     }
 
     /// Get physical expression for a field (dimension or measure)
@@ -657,6 +657,7 @@ pub struct EntitySpans {
     pub description: Option<Span>,
     pub synonyms: Vec<Span>,
     pub primary_key: Vec<Span>,
+    pub time_dimension: Option<Span>,
 }
 
 impl EntitySpans {
@@ -693,6 +694,19 @@ pub struct MeasureSpans {
     pub synonyms: Vec<Span>,
     pub hidden: Option<Span>,
     pub filter: Option<Span>,
+    pub window: Option<Span>,
+    pub grain_to_date: Option<Span>,
+    pub time_dimension: Option<Span>,
+    pub non_additive: Option<NonAdditiveSpans>,
+}
+
+/// Source locations inside a measure's `non_additive` block.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NonAdditiveSpans {
+    pub def: Option<Span>,
+    pub dimension: Option<Span>,
+    pub window_choice: Option<Span>,
+    pub window_groupings: Vec<Span>,
 }
 
 impl MeasureSpans {
@@ -792,6 +806,7 @@ pub struct Entity {
     pub source: Option<EntitySource>,
     /// Dimension names that uniquely identify rows at this entity's grain.
     pub primary_key: Vec<String>,
+    pub time_dimension: Option<String>,
     pub dimensions: Vec<Dimension>,
     pub measures: Vec<Measure>,
     pub relationships: Vec<Relationship>,
@@ -840,6 +855,19 @@ impl Entity {
             _ => None,
         }
     }
+
+    /// Find a measure of this entity by name.
+    pub fn find_measure(&self, name: &str) -> Option<&Measure> {
+        self.measures.iter().find(|measure| measure.name == name)
+    }
+
+    /// The base measure of a cumulative `measure`; `None` if it is not cumulative or the base is missing.
+    pub fn cumulative_base(&self, measure: &Measure) -> Option<&Measure> {
+        match &measure.kind {
+            MeasureKind::Cumulative(cumulative) => self.find_measure(&cumulative.base),
+            MeasureKind::Simple(_) | MeasureKind::Derived | MeasureKind::NonAdditive(_) => None,
+        }
+    }
 }
 
 /// A dimension is a field used for filtering, grouping, or display in queries.
@@ -862,8 +890,9 @@ pub struct Dimension {
 /// A measure is a field used for numerical analysis, typically aggregated.
 ///
 /// Examples include sums of amounts, counts of records, or averages of values.
-/// Measures always have an associated aggregation type that defines how they
-/// should be combined when grouping.
+/// A simple measure aggregates its expr, a derived measure combines other
+/// measures, a cumulative measure windows a base measure over time, and a
+/// non-additive measure aggregates only the rows at the first or last date.
 #[derive(Debug, Clone)]
 pub struct Measure {
     pub name: String,
@@ -874,17 +903,210 @@ pub struct Measure {
     pub data_type: DataType,
     pub hidden: bool,
     pub expr: String,
-    pub aggregation_type: Option<AggregationType>,
+    pub kind: MeasureKind,
     pub filter: Option<String>,
     pub spans: MeasureSpans,
 }
 
 impl Measure {
-    /// Returns true if this measure is derived (no aggregation_type).
+    /// The aggregation of a simple or non-additive measure; `None` for derived and cumulative measures.
+    ///
+    /// Ask this, not `matches!(kind, MeasureKind::Simple(_))`, whenever the question is whether a
+    /// measure aggregates rows: a non-additive measure does too.
+    pub fn aggregation_type(&self) -> Option<&AggregationType> {
+        match &self.kind {
+            MeasureKind::Simple(aggregation_type) => Some(aggregation_type),
+            MeasureKind::NonAdditive(non_additive) => Some(&non_additive.aggregation),
+            MeasureKind::Derived | MeasureKind::Cumulative(_) => None,
+        }
+    }
+
+    /// Returns true if this measure is derived.
     /// Derived measures reference other measures in their expr and use
     /// post-aggregation semantics.
     pub fn is_derived(&self) -> bool {
-        self.aggregation_type.is_none()
+        matches!(self.kind, MeasureKind::Derived)
+    }
+
+    /// Returns true if this measure applies a cumulative window to a base measure.
+    pub fn is_cumulative(&self) -> bool {
+        matches!(self.kind, MeasureKind::Cumulative(_))
+    }
+}
+
+/// How a measure is computed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MeasureKind {
+    /// Aggregates the measure's expr.
+    Simple(AggregationType),
+    /// Combines other measures after aggregation; has no aggregation of its own.
+    Derived,
+    /// Applies a cumulative window to a base measure.
+    Cumulative(CumulativeMeasure),
+    /// Aggregates only the rows at the first or last value of a date dimension.
+    NonAdditive(NonAdditiveMeasure),
+}
+
+/// A measure that must not be summed across dates, such as an account balance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NonAdditiveMeasure {
+    /// The aggregation applied to the rows at the chosen date.
+    pub aggregation: AggregationType,
+    /// A date or datetime dimension of the same entity; the entity's `time_dimension` when the block names none.
+    pub dimension: String,
+    pub window_choice: WindowChoice,
+    /// Dimensions whose values each get their own date, in SMDL order; empty for one date per group.
+    pub window_groupings: Vec<String>,
+}
+
+/// Which value of a non-additive measure's dimension counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowChoice {
+    First,
+    Last,
+}
+
+impl WindowChoice {
+    const VARIANTS: [Self; 2] = [Self::First, Self::Last];
+
+    /// The name `window_choice` is written with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::Last => "last",
+        }
+    }
+}
+
+impl std::str::FromStr for WindowChoice {
+    type Err = &'static str;
+
+    /// Reads the name in any case.
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        Self::VARIANTS
+            .into_iter()
+            .find(|choice| name.eq_ignore_ascii_case(choice.as_str()))
+            .ok_or("window_choice must be first or last")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CumulativeMeasure {
+    /// Base measure in the same entity; the provider checks it is a sum or count measure.
+    pub base: String,
+    pub frame: CumulativeFrame,
+    pub time_dimension: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CumulativeFrame {
+    Rolling { count: u32, unit: CumulativeUnit },
+    ToDate(CumulativeGrain),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CumulativeUnit {
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+impl CumulativeUnit {
+    const VARIANTS: [Self; 5] = [Self::Day, Self::Week, Self::Month, Self::Quarter, Self::Year];
+
+    /// The plural name: `weeks`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "days",
+            Self::Week => "weeks",
+            Self::Month => "months",
+            Self::Quarter => "quarters",
+            Self::Year => "years",
+        }
+    }
+
+    /// The singular name: `week`.
+    pub fn singular(self) -> &'static str {
+        let plural = self.as_str();
+        plural.strip_suffix('s').unwrap_or(plural)
+    }
+
+    /// A window of `count` units as SMDL writes it: `1 month`, `3 months`.
+    pub fn window(self, count: u32) -> String {
+        let name = if count == 1 { self.singular() } else { self.as_str() };
+        format!("{count} {name}")
+    }
+
+    /// `count` units as the (months, days) of an interval; `None` when the interval does not fit in i32.
+    pub fn months_days(self, count: u32) -> Option<(i32, i32)> {
+        let count = i32::try_from(count).ok()?;
+        Some(match self {
+            Self::Day => (0, count),
+            Self::Week => (0, count.checked_mul(7)?),
+            Self::Month => (count, 0),
+            Self::Quarter => (count.checked_mul(3)?, 0),
+            Self::Year => (count.checked_mul(12)?, 0),
+        })
+    }
+}
+
+impl std::str::FromStr for CumulativeUnit {
+    type Err = &'static str;
+
+    /// Reads the singular or the plural name, in any case.
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        Self::VARIANTS
+            .into_iter()
+            .find(|unit| name.eq_ignore_ascii_case(unit.as_str()) || name.eq_ignore_ascii_case(unit.singular()))
+            .ok_or("window unit must be day, week, month, quarter, or year")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CumulativeGrain {
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+    All,
+}
+
+impl CumulativeGrain {
+    const VARIANTS: [Self; 6] = [Self::Day, Self::Week, Self::Month, Self::Quarter, Self::Year, Self::All];
+
+    /// The name `grain_to_date` is written with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Quarter => "quarter",
+            Self::Year => "year",
+            Self::All => "all",
+        }
+    }
+
+    /// The `date_trunc` unit that starts each period, the grain's own name; `None` for `All`, which never resets.
+    pub fn date_trunc_unit(self) -> Option<&'static str> {
+        match self {
+            Self::Day | Self::Week | Self::Month | Self::Quarter | Self::Year => Some(self.as_str()),
+            Self::All => None,
+        }
+    }
+}
+
+impl std::str::FromStr for CumulativeGrain {
+    type Err = &'static str;
+
+    /// Reads the name in any case.
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        Self::VARIANTS
+            .into_iter()
+            .find(|grain| name.eq_ignore_ascii_case(grain.as_str()))
+            .ok_or("grain_to_date must be day, week, month, quarter, year, or all")
     }
 }
 
@@ -1460,6 +1682,92 @@ mod tests {
         match result {
             Err(SemanticError::EntityNotFound(name)) => assert_eq!(name, "non_existent"),
             _ => panic!("Expected EntityNotFound error"),
+        }
+    }
+
+    #[test]
+    fn cumulative_unit_parses_singular_or_plural_in_any_case() {
+        let refused = Err("window unit must be day, week, month, quarter, or year");
+        for (name, expected) in [
+            ("day", Ok(CumulativeUnit::Day)),
+            ("Days", Ok(CumulativeUnit::Day)),
+            ("WEEK", Ok(CumulativeUnit::Week)),
+            ("weeks", Ok(CumulativeUnit::Week)),
+            ("Month", Ok(CumulativeUnit::Month)),
+            ("MONTHS", Ok(CumulativeUnit::Month)),
+            ("quarter", Ok(CumulativeUnit::Quarter)),
+            ("QuArTeRs", Ok(CumulativeUnit::Quarter)),
+            ("YEAR", Ok(CumulativeUnit::Year)),
+            ("years", Ok(CumulativeUnit::Year)),
+            ("dayss", refused),
+            ("s", refused),
+            ("", refused),
+            ("fortnight", refused),
+        ] {
+            assert_eq!(name.parse::<CumulativeUnit>(), expected, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn cumulative_grain_parses_in_any_case() {
+        let refused = Err("grain_to_date must be day, week, month, quarter, year, or all");
+        for (name, expected) in [
+            ("day", Ok(CumulativeGrain::Day)),
+            ("Week", Ok(CumulativeGrain::Week)),
+            ("MONTH", Ok(CumulativeGrain::Month)),
+            ("Quarter", Ok(CumulativeGrain::Quarter)),
+            ("year", Ok(CumulativeGrain::Year)),
+            ("ALL", Ok(CumulativeGrain::All)),
+            // A grain has no plural.
+            ("months", refused),
+            ("", refused),
+            ("fortnight", refused),
+        ] {
+            assert_eq!(name.parse::<CumulativeGrain>(), expected, "{name:?}");
+        }
+    }
+
+    /// The names are what the metadata service writes, so other services read them.
+    #[test]
+    fn cumulative_names_round_trip() {
+        for (unit, name, singular) in [
+            (CumulativeUnit::Day, "days", "day"),
+            (CumulativeUnit::Week, "weeks", "week"),
+            (CumulativeUnit::Month, "months", "month"),
+            (CumulativeUnit::Quarter, "quarters", "quarter"),
+            (CumulativeUnit::Year, "years", "year"),
+        ] {
+            assert_eq!(unit.as_str(), name);
+            assert_eq!(name.parse::<CumulativeUnit>(), Ok(unit));
+            assert_eq!(unit.singular(), singular);
+            assert_eq!(singular.parse::<CumulativeUnit>(), Ok(unit));
+        }
+        for (grain, name, date_trunc_unit) in [
+            (CumulativeGrain::Day, "day", Some("day")),
+            (CumulativeGrain::Week, "week", Some("week")),
+            (CumulativeGrain::Month, "month", Some("month")),
+            (CumulativeGrain::Quarter, "quarter", Some("quarter")),
+            (CumulativeGrain::Year, "year", Some("year")),
+            (CumulativeGrain::All, "all", None),
+        ] {
+            assert_eq!(grain.as_str(), name);
+            assert_eq!(name.parse::<CumulativeGrain>(), Ok(grain));
+            assert_eq!(grain.date_trunc_unit(), date_trunc_unit, "{name}");
+        }
+    }
+
+    #[test]
+    fn months_days_refuses_the_first_count_beyond_i32() {
+        // (unit, largest count that fits, its interval)
+        for (unit, largest, interval) in [
+            (CumulativeUnit::Day, 2_147_483_647, (0, 2_147_483_647)),
+            (CumulativeUnit::Week, 306_783_378, (0, 2_147_483_646)),
+            (CumulativeUnit::Month, 2_147_483_647, (2_147_483_647, 0)),
+            (CumulativeUnit::Quarter, 715_827_882, (2_147_483_646, 0)),
+            (CumulativeUnit::Year, 178_956_970, (2_147_483_640, 0)),
+        ] {
+            assert_eq!(unit.months_days(largest), Some(interval), "{unit:?}");
+            assert_eq!(unit.months_days(largest + 1), None, "{unit:?}");
         }
     }
 }

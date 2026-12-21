@@ -1,0 +1,162 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A measure that reads a measure of another entity makes the
+# entity's scan join that entity. A one-to-many join there repeated the rows under
+# the scan's other measures, and fanout protection did not see it. The entities
+# read the tables of non_additive_measures.smdl and keep its hidden keys.
+
+entity "fanout_customers" {
+  table_name  = "dim_na_customers"
+  primary_key = ["customer_id"]
+
+  dimension "customer_id" {
+    type = "text"
+    expr = "customer_id"
+  }
+
+  dimension "segment" {
+    type = "text"
+    expr = "segment"
+  }
+
+  measure "customer_count" {
+    type             = "integer"
+    aggregation_type = "count"
+    expr             = "customer_id"
+  }
+
+  measure "customer_deposits" {
+    type = "integer"
+    expr = "fanout_accounts.deposit_amount"
+  }
+
+  measure "customer_balance" {
+    type = "integer"
+    expr = "fanout_accounts.ending_balance"
+  }
+
+  # The join to accounts repeats each customer row.
+  measure "customers_plus_deposits" {
+    type = "integer"
+    expr = "customer_count + fanout_accounts.deposit_amount"
+  }
+
+  # The joins to accounts and transactions repeat each other's rows.
+  measure "deposits_net_of_transactions" {
+    type = "integer"
+    expr = "fanout_accounts.deposit_amount - fanout_transactions.amount"
+  }
+
+  measure "balance_net_of_transactions" {
+    type = "integer"
+    expr = "fanout_accounts.ending_balance - fanout_transactions.amount"
+  }
+
+  # Reads a dimension, so fanout protection cannot rewrite it.
+  measure "retail_deposits" {
+    type = "integer"
+    expr = "CASE WHEN segment = 'Retail' THEN fanout_accounts.deposit_amount ELSE 0 END"
+  }
+
+  relationship "accounts" {
+    type = "one_to_many"
+    expr = "fanout_customers.customer_id = fanout_accounts.customer_id"
+  }
+
+  relationship "transactions" {
+    type = "one_to_many"
+    expr = "fanout_customers.customer_id = fanout_transactions.customer_id"
+  }
+}
+
+entity "fanout_accounts" {
+  table_name     = "fact_na_account_balances"
+  primary_key    = ["account_id", "balance_date"]
+  time_dimension = "balance_date"
+
+  dimension "balance_date" {
+    type = "date"
+    expr = "balance_date"
+  }
+
+  dimension "account_id" {
+    type   = "text"
+    expr   = "account_id"
+    hidden = true
+  }
+
+  dimension "customer_id" {
+    type   = "text"
+    expr   = "customer_id"
+    hidden = true
+  }
+
+  measure "deposit_amount" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "deposits"
+  }
+
+  # An additive measure of every date, for a call next to customer_deposits.
+  measure "total_balance" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "balance"
+  }
+
+  measure "ending_balance" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "balance"
+
+    non_additive {
+      window_choice = "last"
+    }
+  }
+
+  relationship "customer" {
+    type = "many_to_one"
+    expr = "fanout_accounts.customer_id = fanout_customers.customer_id"
+  }
+}
+
+entity "fanout_transactions" {
+  table_name  = "fact_na_transactions"
+  primary_key = ["transaction_id"]
+
+  dimension "transaction_id" {
+    type = "integer"
+    expr = "transaction_id"
+  }
+
+  dimension "customer_id" {
+    type = "text"
+    expr = "customer_id"
+  }
+
+  measure "amount" {
+    type             = "integer"
+    aggregation_type = "sum"
+    expr             = "amount"
+  }
+
+  relationship "customer" {
+    type = "many_to_one"
+    expr = "fanout_transactions.customer_id = fanout_customers.customer_id"
+  }
+}

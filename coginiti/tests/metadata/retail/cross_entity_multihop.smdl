@@ -1,0 +1,360 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Fixtures for AC-4 "multi-hop cross-entity reference" tests.
+// See tests/sql/cross_entity_multihop.slt for the scenarios that use these.
+// All entities are `mh_`-prefixed to avoid name collisions with
+// circular_reference.smdl, cross_entity_refs.smdl, cross_entity_cycles.smdl.
+
+// ----------------------------------------------------------------------
+// 3-hop chain
+//   mh_fact -> mh_header -> mh_persona -> mh_address
+// Uses dim_address.csv (real 4th physical table) so joining all four
+// entities doesn't trigger duplicate-qualified-column errors that alias
+// tables would produce.
+// ----------------------------------------------------------------------
+
+entity "mh_fact" {
+  table_name = "fact_sales_detail"
+  label = "Multi-hop Sales Fact"
+
+  dimension "sales_detail_key" {
+    type = "integer"
+    expr = "sales_detail_key"
+  }
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  // 3-hop cross-entity dim reaching mh_address.city
+  //   mh_fact -> mh_header -> mh_persona -> mh_address
+  dimension "three_hop_city" {
+    type = "text"
+    expr = "mh_address.city"
+  }
+
+  // Multi-hop cross-entity dim that resolves to a MEASURE
+  // (not a dimension) on the terminal entity. Mirrors the single-hop
+  // header_transaction_date pattern but at 3-hop depth.
+  dimension "city_length" {
+    type = "integer"
+    expr = "mh_address.city_len"
+  }
+
+  measure "qty" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "unit_quantity"
+  }
+
+  relationship "to_header" {
+    type = "many_to_one"
+    expr = "mh_fact.sales_header_key = mh_header.sales_header_key"
+  }
+}
+
+entity "mh_header" {
+  table_name = "fact_sales_header"
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  dimension "persona_key" {
+    type = "text"
+    expr = "persona_key"
+  }
+
+  relationship "to_persona" {
+    type = "many_to_one"
+    expr = "mh_header.persona_key = mh_persona.persona_key"
+  }
+}
+
+entity "mh_persona" {
+  table_name = "dim_persona"
+
+  dimension "persona_key" {
+    type = "text"
+    expr = "persona_key"
+  }
+
+  dimension "first_name" {
+    type = "text"
+    expr = "first_name"
+  }
+
+  relationship "to_address" {
+    type = "many_to_one"
+    expr = "mh_persona.persona_key = mh_address.persona_key"
+  }
+}
+
+// Terminal of the 3-hop chain. New physical table dim_address registered
+// in tests/datafusion_engine.rs.
+entity "mh_address" {
+  table_name = "dim_address"
+
+  dimension "address_key" {
+    type = "text"
+    expr = "address_key"
+  }
+
+  dimension "persona_key" {
+    type = "text"
+    expr = "persona_key"
+  }
+
+  dimension "city" {
+    type = "text"
+    expr = "city"
+  }
+
+  dimension "country" {
+    type = "text"
+    expr = "country"
+  }
+
+  // Terminal measure (not a dimension) on the 3-hop-reachable entity.
+  // Column-passthrough pattern matches cross_entity_sales.header_transaction_date.
+  measure "city_len" {
+    type = "integer"
+    aggregation_type = "min"
+    expr = "LENGTH(city)"
+  }
+}
+
+// ----------------------------------------------------------------------
+// Null-propagation through multi-hop + self-ref via alias
+//   mh_emp (dim_employee) -> mh_dept (dim_department) -> mh_mgr (dim_employee alias)
+//
+// Chain uses the G7b-style transitive resolution pattern: mh_dept exposes
+// a cross-entity dim manager_name_proxy = "mh_mgr.employee_name", and
+// mh_emp exposes manager_name = "mh_dept.manager_name_proxy".
+//
+// Null-propagation: Eve Davis belongs to DEPT003, whose
+// manager_employee_id is NULL (dim_department.csv:4), so the chain
+// LEFT-JOINs to no manager row and returns NULL.
+//
+// Self-ref via alias: mh_mgr and mh_emp both point to
+// dim_employee. The planner must recognize them as distinct entities
+// despite the shared physical table.
+// ----------------------------------------------------------------------
+entity "mh_emp" {
+  table_name = "dim_employee"
+  label = "Multi-hop Employee"
+
+  dimension "employee_id" {
+    type = "text"
+    expr = "employee_id"
+  }
+
+  dimension "employee_name" {
+    type = "text"
+    expr = "employee_name"
+  }
+
+  dimension "department_id" {
+    type = "text"
+    expr = "department_id"
+  }
+
+  // 3-hop chain via a transitive cross-entity dim on mh_dept.
+  dimension "manager_name" {
+    type = "text"
+    expr = "mh_dept.manager_name_proxy"
+  }
+
+  relationship "to_dept" {
+    type = "many_to_one"
+    expr = "mh_emp.department_id = mh_dept.department_id"
+  }
+}
+
+entity "mh_dept" {
+  table_name = "dim_department"
+
+  dimension "department_id" {
+    type = "text"
+    expr = "department_id"
+  }
+
+  dimension "department_name" {
+    type = "text"
+    expr = "department_name"
+  }
+
+  dimension "manager_employee_id" {
+    type = "text"
+    expr = "manager_employee_id"
+  }
+
+  // Transitive cross-entity dim — resolves to mh_mgr.employee_name when
+  // mh_dept is reached as an intermediate hop from mh_emp.
+  dimension "manager_name_proxy" {
+    type = "text"
+    expr = "mh_mgr.employee_name"
+  }
+
+  relationship "to_manager" {
+    type = "many_to_one"
+    expr = "mh_dept.manager_employee_id = mh_mgr.employee_id"
+  }
+}
+
+// Alias of dim_employee used as the terminal of the 3-hop chain.
+// Shares physical table with mh_emp — this exercises self-ref via alias.
+entity "mh_mgr" {
+  table_name = "dim_employee"
+
+  dimension "employee_id" {
+    type = "text"
+    expr = "employee_id"
+  }
+
+  dimension "employee_name" {
+    type = "text"
+    expr = "employee_name"
+  }
+}
+
+// ----------------------------------------------------------------------
+// Diamond / ambiguous path detection
+//   mh_diamond_a -> mh_diamond_b -> mh_diamond_d      (2-hop via B)
+//   mh_diamond_a -> mh_diamond_c -> mh_diamond_d      (2-hop via C)
+// Two paths of equal length to the same terminal. The resolver should
+// error with "ambiguous" per the card's AC-7 and the risk mitigation
+// stated in the card's Risk 2. Today, BFS silently returns whichever
+// path it finds first.
+//
+// Join keys for C->D and sales_detail_key overlap are synthetic
+// (never match real data); only the relationship topology matters for
+// ambiguity detection.
+// ----------------------------------------------------------------------
+entity "mh_diamond_a" {
+  table_name = "fact_sales_detail"
+
+  dimension "sales_detail_key" {
+    type = "integer"
+    expr = "sales_detail_key"
+  }
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  // Cross-entity dim that triggers the ambiguity check — two paths reach
+  // mh_diamond_d from mh_diamond_a.
+  dimension "diamond_year" {
+    type = "integer"
+    expr = "mh_diamond_d.year"
+  }
+
+  relationship "via_b" {
+    type = "many_to_one"
+    expr = "mh_diamond_a.sales_header_key = mh_diamond_b.sales_header_key"
+  }
+
+  relationship "via_c" {
+    type = "many_to_one"
+    expr = "mh_diamond_a.product_key = mh_diamond_c.offering_item_key"
+  }
+}
+
+entity "mh_diamond_b" {
+  table_name = "fact_sales_header"
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  relationship "to_d" {
+    type = "many_to_one"
+    expr = "mh_diamond_b.sales_header_key = mh_diamond_d.date_key"
+  }
+}
+
+entity "mh_diamond_c" {
+  table_name = "dim_offering_item"
+
+  dimension "offering_item_key" {
+    type = "text"
+    expr = "offering_item_key"
+  }
+
+  relationship "to_d" {
+    type = "many_to_one"
+    expr = "mh_diamond_c.offering_item_key = mh_diamond_d.date_key"
+  }
+}
+
+entity "mh_diamond_d" {
+  table_name = "dim_date"
+
+  dimension "date_key" {
+    type = "text"
+    expr = "date_key"
+  }
+
+  dimension "year" {
+    type = "integer"
+    expr = "year"
+  }
+}
+
+// ----------------------------------------------------------------------
+// Mixed-direction chain (many_to_one -> one_to_many)
+//   mh_onetomany (fact_sales_header) -one_to_many-> sales_detail
+// Cross-entity dim first_product_key = "sales_detail.product_key" reaches
+// the child-side column over a one_to_many edge. Today this cannot resolve
+// because the OneToMany arm in map_join_type is commented out at
+// src/sql/analyzer_rules/entity_generation_rule.rs:1858.
+// ----------------------------------------------------------------------
+entity "mh_onetomany" {
+  table_name = "fact_sales_header"
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  // Resolves through a one_to_many relationship.
+  dimension "first_product_key" {
+    type = "text"
+    expr = "sales_detail.product_key"
+  }
+
+  relationship "to_details" {
+    type = "one_to_many"
+    expr = "mh_onetomany.sales_header_key = sales_detail.sales_header_key"
+  }
+}

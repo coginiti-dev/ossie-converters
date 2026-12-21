@@ -88,6 +88,7 @@ Timed-out process groups are killed on POSIX systems. Logs go directly to files.
 | Holistics | Compiled dataset JSON import and AML source export; re-import of generated AML requires a Holistics compiler |
 | Ataccama, Polaris | Explicit skip: requires a provisioned live REST catalog, outside the file runner |
 | Ontology, Palantir, RelationalAI | Explicit skip: uses the ontology domain/schema, requiring a separate matrix |
+| Coginiti | Explicit skip: a Rust CLI, which the runner does not prepare; its own CI imports the `ossie` examples |
 
 All adapters run in the owning converter's environment. New native-content
 inspectors count format-specific model members; these checks do not imply vendor

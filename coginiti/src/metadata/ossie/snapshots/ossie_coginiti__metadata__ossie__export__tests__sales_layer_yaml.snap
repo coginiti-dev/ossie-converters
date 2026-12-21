@@ -1,0 +1,97 @@
+---
+source: src/metadata/ossie/export.rs
+expression: success.yaml
+---
+version: 0.3.0.dev0
+name: sales_layer
+datasets:
+- name: orders
+  source: public.orders
+  primary_key:
+  - order_id
+  description: Order transactions
+  ai_context:
+    synonyms:
+    - purchases
+  fields:
+  - name: order_id
+    expression:
+      sql: order_id
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: order_id
+    label: order_id
+    datatype: Integer
+  - name: customer_id
+    expression:
+      sql: customer_id
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: customer_id
+    label: customer_id
+    datatype: Integer
+  - name: is_large
+    expression:
+      sql: amount > 100
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: amount > 100
+    label: is_large
+    datatype: Boolean
+    nonportable_extensions:
+    - vendor_name: COGINITI
+      data:
+        hidden: true
+        v: 1
+  metrics:
+  - name: total_amount
+    expression:
+      sql: SUM(source.amount)
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: SUM(source.amount)
+    description: Sum of order amounts
+    datatype: Decimal
+    nonportable_extensions:
+    - vendor_name: COGINITI
+      data:
+        label: Total Amount
+        v: 1
+  - name: customer_count
+    expression:
+      sql: COUNT(DISTINCT customer_id)
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: COUNT(DISTINCT customer_id)
+    datatype: Integer
+    nonportable_extensions:
+    - vendor_name: COGINITI
+      data:
+        label: customer_count
+        v: 1
+  nonportable_extensions:
+  - vendor_name: COGINITI
+    data:
+      label: Orders
+      v: 1
+- name: customers
+  source: customers
+  primary_key:
+  - id
+  fields:
+  - name: id
+    expression:
+      sql: id
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: id
+    label: id
+    datatype: Integer
+relationships:
+- name: customer
+  from: orders
+  to: customers
+  from_columns:
+  - customer_id
+  to_columns:
+  - id

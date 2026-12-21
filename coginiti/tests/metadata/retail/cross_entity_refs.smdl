@@ -1,0 +1,274 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Entity demonstrating cross-entity references in dimension exprs and measure filters.
+// Uses the fact_sales_detail physical table with cross-entity refs to dim_product.
+
+entity "cross_entity_sales" {
+  table_name = "fact_sales_detail"
+  label = "Cross-Entity Sales"
+  description = "Sales entity with cross-entity dimension and filtered measure"
+
+  dimension "sales_detail_key" {
+    label = "Sales Detail Key"
+    type = "number"
+    expr = "sales_detail_key"
+  }
+
+  dimension "product_key" {
+    label = "Product Key"
+    type = "text"
+    expr = "product_key"
+  }
+
+  dimension "sales_header_key" {
+    label = "Sales Header Key"
+    type = "number"
+    expr = "sales_header_key"
+  }
+
+  // Cross-entity dimension: references dim_product.product_name
+  dimension "product_name" {
+    label = "Product Name"
+    type = "text"
+    expr = "dim_product.product_name"
+  }
+
+  dimension "is_widget" {
+    label = "Is Widget"
+    type = "bool"
+    expr = "dim_product.product_name LIKE 'Widget%'"
+    hidden = true
+  }
+
+  measure "unit_quantity" {
+    label = "Unit Quantity"
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "unit_quantity"
+  }
+
+  measure "unit_price_amount" {
+    label = "Unit Price Amount"
+    type = "number"
+    aggregation_type = "sum"
+    expr = "unit_price_amount"
+  }
+
+  // Cross-entity filtered measure: filter references dim_product.product_name
+  measure "widget_a_quantity" {
+    label = "Widget A Quantity"
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "unit_quantity"
+    filter = "dim_product.product_name = 'Widget A'"
+  }
+
+  // Cross-entity filtered custom measure: custom aggregation + cross-entity filter
+  measure "min_widget_a_price" {
+    label = "Min Widget A Price"
+    type = "number"
+    aggregation_type = "custom"
+    expr = "MIN(unit_price_amount)"
+    filter = "dim_product.product_name = 'Widget A'"
+  }
+
+  // Multi-hop cross-entity filter: filter references dim_persona.first_name,
+  // reached via cross_entity_sales → sales_header → dim_persona.
+  measure "john_quantity" {
+    label = "John Quantity"
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "unit_quantity"
+    filter = "dim_persona.first_name = 'John'"
+  }
+
+  // Second cross-entity dimension from dim_product (different column than product_name)
+  dimension "product_offering_key" {
+    label = "Product Offering Key"
+    type = "text"
+    expr = "dim_product.product_key"
+  }
+
+  // Cross-entity dimension referencing a measure (not a dimension) on the target entity.
+  // sales_header.first_transaction_date is a measure with expr = "transaction_datetime".
+  dimension "header_transaction_date" {
+    label = "Header Transaction Date"
+    type = "datetime"
+    expr = "sales_header.first_transaction_date"
+  }
+
+  // Multi-hop cross-entity dimension: references dim_persona via sales_header
+  dimension "customer_first_name" {
+    label = "Customer First Name"
+    type = "text"
+    expr = "dim_persona.first_name"
+  }
+
+  // Multi-hop cross-entity computed dimension: references dim_persona.full_name
+  // which itself is a compound expression (first_name || ' ' || last_name)
+  dimension "customer_full_name" {
+    label = "Customer Full Name"
+    type = "text"
+    expr = "dim_persona.full_name"
+  }
+
+  // Simple measure with CASE WHEN referencing a cross-entity dimension.
+  // Pre-aggregation: SUM(CASE WHEN ... THEN col ELSE 0 END).
+  measure "widget_a_revenue" {
+    label = "Widget A Revenue"
+    type = "number"
+    aggregation_type = "sum"
+    expr = "CASE WHEN dim_product.product_name = 'Widget A' THEN unit_price_amount ELSE 0 END"
+  }
+
+  // Derived measure composing a cross-entity filtered measure with an unfiltered one.
+  // Verifies that widget_a_quantity (with a cross-entity filter) can be used in a
+  // derived expression alongside a local measure in the same entity.
+  measure "widget_a_share" {
+    label = "Widget A Share"
+    type = "number"
+    expr = "CAST(widget_a_quantity AS DOUBLE) / NULLIF(CAST(unit_quantity AS DOUBLE), 0)"
+  }
+
+  // ─────────────────────────────────────────────────────────────────
+  // Additional derived measures for test coverage.
+  // Each exercises a distinct derivation shape over cross-entity inputs.
+  // ─────────────────────────────────────────────────────────────────
+
+  // Depth-3 chain: widget_a_share_pct → widget_a_share → (widget_a_quantity, unit_quantity).
+  // Expected: 0.35 * 100 = 35.
+  measure "widget_a_share_pct" {
+    label = "Widget A Share %"
+    type = "number"
+    expr = "widget_a_share * 100"
+  }
+
+  // Derived of derived with SQL function wrapper.
+  // Expected: ROUND(0.35, 2) = 0.35.
+  measure "widget_a_share_rounded" {
+    label = "Widget A Share Rounded"
+    type = "number"
+    expr = "ROUND(widget_a_share, 2)"
+  }
+
+  // COALESCE pass-through over a cross-entity-filtered measure.
+  // Expected: same as widget_a_share (0.35) — COALESCE with 0 has no effect here.
+  measure "safe_widget_a_share" {
+    label = "Safe Widget A Share"
+    type = "number"
+    expr = "COALESCE(widget_a_share, 0)"
+  }
+
+  // Derived composing TWO cross-entity-filtered measures that resolve via
+  // DIFFERENT relationship chains:
+  //   widget_a_quantity → cross_entity_sales → dim_product (1 hop)
+  //   john_quantity     → cross_entity_sales → sales_header → dim_persona (2 hops)
+  // Both joins must be present and not collapsed.
+  // Expected: 7 + 9 = 16.
+  measure "widget_a_plus_john" {
+    label = "Widget A + John Quantity"
+    type = "integer"
+    expr = "widget_a_quantity + john_quantity"
+  }
+
+  // Parenthesised multi-operand derived over cross-entity measures.
+  // Expected: (7 + 9) / (20 - 7) = 16 / 13 ≈ 1.2308.
+  measure "multi_hop_ratio" {
+    label = "Multi-hop Ratio"
+    type = "number"
+    expr = "(widget_a_quantity + john_quantity) / NULLIF(CAST(unit_quantity AS DOUBLE) - CAST(widget_a_quantity AS DOUBLE), 0)"
+  }
+
+  // Derived over the CASE-WHEN-backed widget_a_revenue (cross-entity in expr).
+  // Expected: 59.97 / 20 = 2.9985.
+  measure "widget_a_revenue_per_unit" {
+    label = "Widget A Revenue per Unit"
+    type = "number"
+    expr = "widget_a_revenue / NULLIF(CAST(unit_quantity AS DOUBLE), 0)"
+  }
+
+  relationship "product" {
+    label = "Product"
+    type = "many_to_one"
+    expr = "cross_entity_sales.product_key = dim_product.product_key"
+  }
+
+  relationship "header" {
+    label = "Sales Header"
+    type = "many_to_one"
+    expr = "cross_entity_sales.sales_header_key = sales_header.sales_header_key"
+  }
+}
+
+// Dimension entity with a measure whose semantic name differs from its physical expr.
+// Used to test composite relationship conditions that reference measures.
+entity "dim_product_ext" {
+  table_name = "dim_offering_item"
+
+  dimension "product_key" {
+    type = "text"
+    expr = "offering_item_key"
+  }
+
+  dimension "product_name" {
+    type = "text"
+    expr = "item_name"
+  }
+
+  // Measure: semantic name "name_value" maps to physical column "item_name"
+  measure "name_value" {
+    type = "text"
+    aggregation_type = "min"
+    expr = "item_name"
+  }
+}
+
+// Fact entity with a composite relationship that references a measure on the target.
+// The relationship condition includes: dim_product_ext.name_value
+// which must resolve to dim_offering_item.item_name (not dim_offering_item.name_value).
+entity "composite_rel_fact" {
+  table_name = "fact_sales_detail"
+
+  dimension "detail_key" {
+    type = "number"
+    expr = "sales_detail_key"
+  }
+
+  dimension "product_key" {
+    type = "text"
+    expr = "product_key"
+  }
+
+  // Cross-entity dimension to trigger the internal join
+  dimension "ext_product_name" {
+    type = "text"
+    expr = "dim_product_ext.product_name"
+  }
+
+  measure "qty" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "unit_quantity"
+  }
+
+  // Composite relationship: join key + filter referencing a measure on the target
+  relationship "to_product_ext" {
+    type = "many_to_one"
+    expr = "composite_rel_fact.product_key = dim_product_ext.product_key AND composite_rel_fact.product_key > dim_product_ext.name_value"
+  }
+}

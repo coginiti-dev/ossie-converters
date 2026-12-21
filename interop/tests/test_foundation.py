@@ -65,12 +65,13 @@ MODEL = {
 
 def test_committed_manifest_registers_all_converter_projects():
     manifest = load_manifest(ROOT / "interop/manifest.yaml", ROOT)
-    # polaris and salesforce are Maven projects with no pyproject.toml.
+    # polaris and salesforce are Maven projects with no pyproject.toml; the
+    # Rust projects are found by their Cargo.toml.
     assert set(manifest.converters) == {
         p.parent.name
         for p in ROOT.glob("*/pyproject.toml")
         if p.parent.name != "interop"
-    } | {"polaris", "salesforce"}
+    } | {p.parent.name for p in ROOT.glob("*/Cargo.toml")} | {"polaris", "salesforce"}
     assert sum(a != b for a in manifest.converters for b in manifest.converters) == len(
         manifest.converters
     ) * (len(manifest.converters) - 1)

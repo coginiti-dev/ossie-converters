@@ -1,0 +1,669 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+domain "cust001_sales" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  filter "cust001_only" {
+    expr = "sales_header.persona_key = 'CUST001'"
+  }
+}
+
+domain "detail_public_subset" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "unit_quantity"]
+  }
+}
+
+domain "product_exclude_name" {
+  entity "dim_product" {
+    exclude = ["product_name"]
+  }
+}
+
+domain_template "product_family_sales" {
+  parameter "family" {
+    type = "text"
+  }
+
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "dim_product" {
+    include = ["product_key", "product_name"]
+  }
+
+  filter "product_family_only" {
+    expr = "dim_product.product_name LIKE ${family}"
+  }
+}
+
+domain "widget_sales" {
+  template = "product_family_sales"
+
+  values = {
+    family = "Widget%"
+  }
+}
+
+domain "gadget_sales" {
+  template = "product_family_sales"
+
+  values = {
+    family = "Gadget%"
+  }
+}
+
+domain "cross_entity_widget_sales" {
+  entity "cross_entity_sales" {
+    include = ["product_name", "unit_quantity"]
+  }
+
+  entity "dim_product" {
+    include = []
+  }
+
+  filter "widget_only" {
+    expr = "dim_product.product_name LIKE 'Widget%'"
+  }
+}
+
+domain "derived_predicate_widget_sales" {
+  entity "cross_entity_sales" {
+    include = ["unit_quantity"]
+  }
+
+  entity "dim_product" {
+    include = []
+  }
+
+  filter "widget_only" {
+    expr = "cross_entity_sales.is_widget"
+  }
+}
+
+domain "john_sales" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  entity "dim_persona" {
+    include = []
+  }
+
+  filter "john_only" {
+    expr = "dim_persona.full_name = 'John Smith'"
+  }
+}
+
+domain "persona_scoped_sales" {
+  entity "sales_detail" {
+    include = ["unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  entity "dim_persona" {
+    include = ["full_name"]
+  }
+}
+
+domain "cust001_widget_sales" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  entity "dim_product" {
+    include = []
+  }
+
+  filter "cust001_only" {
+    expr = "sales_header.persona_key = 'CUST001'"
+  }
+
+  filter "widget_only" {
+    expr = "dim_product.product_name LIKE 'Widget%'"
+  }
+}
+
+domain "derived_measure_sales" {
+  entity "sales_detail" {
+    include = ["product_key", "chained_big_widget_a_or_b_quantity"]
+  }
+}
+
+domain "cross_entity_derived_sales" {
+  entity "dm_detail" {
+    include = ["chain_total"]
+  }
+
+  entity "dm_header" {
+    include = []
+  }
+
+  entity "dm_persona" {
+    include = []
+  }
+}
+
+domain "cust001_fanout" {
+  entity "sales_header" {
+    include = ["persona_key", "header_key_sum"]
+  }
+
+  entity "sales_detail" {
+    include = ["sales_header_key", "unit_quantity"]
+  }
+
+  filter "cust001_only" {
+    expr = "sales_header.persona_key = 'CUST001'"
+  }
+}
+
+domain "null_policy_sales" {
+  entity "domain_policy_fact" {
+    include = ["fact_key", "target_key", "qty"]
+  }
+
+  entity "domain_policy_target" {
+    include = ["target_key", "policy_value"]
+  }
+
+  filter "null_only" {
+    expr = "domain_policy_target.policy_value IS NULL"
+  }
+}
+
+domain "coalesce_policy_sales" {
+  entity "domain_policy_fact" {
+    include = ["fact_key", "qty"]
+  }
+
+  entity "domain_policy_target" {
+    include = []
+  }
+
+  filter "zero_when_null" {
+    expr = "COALESCE(domain_policy_target.policy_value, 0) = 0"
+  }
+}
+
+domain "direct_null_policy" {
+  entity "domain_policy_target" {
+    include = ["target_key"]
+  }
+
+  filter "null_only" {
+    expr = "domain_policy_target.policy_value IS NULL"
+  }
+}
+
+// A domain whose mandatory filter targets the *base* entity, not a joined one.
+//
+// Every other domain here filters through a relationship, which puts the
+// predicate on the right side of the join where it behaves. A base-entity
+// predicate combined with a cross-entity projection is the shape that exposed
+// the filter being folded into the LEFT JOIN's ON clause, where it stops
+// filtering at all.
+domain "base_predicate_sales" {
+  entity "cross_entity_sales" {
+    include = ["product_key", "product_name", "unit_quantity"]
+  }
+
+  entity "dim_product" {
+    include = []
+  }
+
+  filter "base_only" {
+    expr = "cross_entity_sales.product_key = 'PROD001'"
+  }
+}
+
+// A domain whose filter has nothing to say about one of its entities.
+//
+// The filter reaches sales_detail through sales_header. It cannot reach dim_product: a product is not a
+// customer's, so getting there means going back up through sales_detail, a one-to-many hop. Naming
+// dim_product keeps the product list whole and still filters the sales, which is the shape every
+// row-level-security domain with a second dimension runs into.
+domain "cust001_sales_all_products" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  entity "dim_product" {
+    include = ["product_key", "product_name"]
+  }
+
+  filter "cust001_only" {
+    expr       = "sales_header.persona_key = 'CUST001'"
+    unfiltered = ["dim_product"]
+  }
+}
+
+// The same shape as cust001_sales_all_products, minus the exemption.
+//
+// The pair is the point: an exposed entity the filter cannot reach refuses the whole domain, and only the
+// author naming that entity changes it. The loosening has to be written down to take effect.
+domain "cust001_sales_strict_products" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  entity "dim_product" {
+    include = ["product_key", "product_name"]
+  }
+
+  filter "cust001_only" {
+    expr = "sales_header.persona_key = 'CUST001'"
+  }
+}
+
+// Two filters, each exempting the entity the other one cannot reach.
+//
+// The exemption belongs to the filter that writes it, and here the two cross: dim_product is widgets_only's
+// own target and out of john_only's reach, dim_persona is the mirror image. The sales both filters reach are
+// what a pooled list would also return, so the two dimension lists are what the pair is for -- pooling the
+// names would hand back all five products and all five customers with nothing looking wrong.
+domain "widget_john_sales" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  entity "dim_product" {
+    include = ["product_key", "product_name"]
+  }
+
+  entity "dim_persona" {
+    include = ["persona_key", "full_name"]
+  }
+
+  filter "widgets_only" {
+    expr       = "dim_product.product_name LIKE 'Widget%'"
+    unfiltered = ["dim_persona"]
+  }
+
+  filter "john_only" {
+    expr       = "dim_persona.full_name = 'John Smith'"
+    unfiltered = ["dim_product"]
+  }
+}
+
+// The same pair of filters, with the internal path entity exempted too.
+//
+// The pair with widget_john_sales is the point. Reaching dim_persona from sales_detail goes through
+// sales_header, and widgets_only cannot reach dim_product from there -- a header holds many details, so
+// getting to a product means a one-to-many hop. Loading says so with a warning only, because sales_header
+// exposes no field anyone can read, and planning scans it as though widgets_only named it. Naming
+// sales_header here makes that explicit and changes nothing a user can see: the sales still carry both
+// filters, and sales_header has no queryable field of its own.
+domain "widget_john_sales_open_header" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  entity "dim_product" {
+    include = ["product_key", "product_name"]
+  }
+
+  entity "dim_persona" {
+    include = ["persona_key", "full_name"]
+  }
+
+  filter "widgets_only" {
+    expr       = "dim_product.product_name LIKE 'Widget%'"
+    unfiltered = ["dim_persona", "sales_header"]
+  }
+
+  filter "john_only" {
+    expr       = "dim_persona.full_name = 'John Smith'"
+    unfiltered = ["dim_product"]
+  }
+}
+
+// The same shape on the dm_* chain, with a measure on the persona side.
+//
+// widget_john_sales cannot show whether skipping a filter on an internal hop multiplies a measure: its only
+// measure is on sales_detail, and every join from there runs many_to_one. Here prod001_only reaches dm_detail
+// directly but not the internal dm_header, because a header holds many lines, and john_only reaches all three.
+// dm_persona carries a count on the "one" side of the hop, so joining it to dm_detail fans it out through
+// dm_header. The _unfiltered domain names dm_header in prod001_only's list, and the pair must answer alike.
+domain "john_prod001_sales_with_internal_entity" {
+  entity "dm_detail" {
+    include = ["sales_detail_key", "product_key", "simple_detail_qty"]
+  }
+
+  entity "dm_header" {
+    include = []
+  }
+
+  entity "dm_persona" {
+    include = ["persona_key", "first_name", "simple_persona_count"]
+  }
+
+  filter "prod001_only" {
+    expr       = "dm_detail.product_key = 'PROD001'"
+    unfiltered = ["dm_persona"]
+  }
+
+  filter "john_only" {
+    expr = "dm_persona.persona_key = 'CUST001'"
+  }
+}
+
+domain "john_prod001_sales_with_internal_entity_unfiltered" {
+  entity "dm_detail" {
+    include = ["sales_detail_key", "product_key", "simple_detail_qty"]
+  }
+
+  entity "dm_header" {
+    include = []
+  }
+
+  entity "dm_persona" {
+    include = ["persona_key", "first_name", "simple_persona_count"]
+  }
+
+  filter "prod001_only" {
+    expr       = "dm_detail.product_key = 'PROD001'"
+    unfiltered = ["dm_persona", "dm_header"]
+  }
+
+  filter "john_only" {
+    expr = "dm_persona.persona_key = 'CUST001'"
+  }
+}
+
+// cust001_fanout, with the entity the filter *can* reach left unfiltered.
+//
+// Every other exemption in this file names an entity the filter could not have reached in any case. This is
+// the other kind, and it is the argument for a named list over the withdrawn mode: sales_detail is one
+// many_to_one hop from sales_header, so the filter does bound it and the author is saying not to. The pair
+// with cust001_fanout is the point -- one line apart, and the fact goes from CUST001's 9 units to the model's
+// 20 while the header list does not move.
+domain "cust001_fanout_all_details" {
+  entity "sales_header" {
+    include = ["persona_key", "header_key_sum"]
+  }
+
+  entity "sales_detail" {
+    include = ["sales_header_key", "unit_quantity"]
+  }
+
+  filter "cust001_only" {
+    expr       = "sales_header.persona_key = 'CUST001'"
+    unfiltered = ["sales_detail"]
+  }
+}
+
+// Date literal forms in a mandatory filter.
+//
+// The five domains are the same shape as cust001_sales -- a filter on
+// sales_header reaching sales_detail through the relationship -- and differ
+// only in how the cut-off date is written:
+//
+//   date_cast_sales       CAST('...' AS DATE)
+//   date_to_date_sales    TO_DATE('...')
+//   date_typed_sales      DATE '...'
+//   ts_typed_sales        TIMESTAMP '...'
+//   date_make_date_sales  MAKE_DATE(y, m, d)
+//
+// Headers 3, 4 and 5 fall on or after 2024-01-16, carrying 13 units between them.
+domain "date_cast_sales" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  filter "since_jan16" {
+    expr = "sales_header.transaction_date >= CAST('2024-01-16' AS DATE)"
+  }
+}
+
+domain "date_to_date_sales" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  filter "since_jan16" {
+    expr = "sales_header.transaction_date >= TO_DATE('2024-01-16')"
+  }
+}
+
+domain "date_typed_sales" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  filter "since_jan16" {
+    expr = "sales_header.transaction_date >= DATE '2024-01-16'"
+  }
+}
+
+domain "ts_typed_sales" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  filter "since_jan16" {
+    expr = "sales_header.transaction_datetime >= TIMESTAMP '2024-01-16 00:00:00'"
+  }
+}
+
+domain "date_make_date_sales" {
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "sales_header" {
+    include = []
+  }
+
+  filter "since_jan16" {
+    expr = "sales_header.transaction_date >= MAKE_DATE(2024, 1, 16)"
+  }
+}
+
+// Template values that are not plain words.
+//
+// widget_sales and gadget_sales above are the whole of the value coverage, and
+// both are a plain word. The value's type is what decides how it reaches the
+// filter (render_template_value_as_sql_literal in src/metadata/domain/normalizer.rs):
+// text goes through the platform's quote_string_literal, a number is spliced in
+// exactly as it was authored, and a bool becomes a bare TRUE or FALSE. Three
+// renderers, three ways to be wrong.
+//
+// The templates below are the same shape as product_family_sales, so that the
+// value is the only thing that differs. header_floor names a field the domain
+// does not expose, the way cust001_only names sales_header.persona_key.
+domain_template "header_floor_sales" {
+  parameter "min_header" {
+    type = "number"
+  }
+
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  filter "header_floor" {
+    expr = "sales_detail.sales_header_key >= ${min_header}"
+  }
+}
+
+// Headers 4 and 5 carry 6 and 4 units.
+domain "header_floor_whole_sales" {
+  template = "header_floor_sales"
+
+  values = {
+    min_header = 4
+  }
+}
+
+// The same two headers from a fraction. A number is not parsed and re-printed,
+// it is spliced in as authored, so this is the test that the decimal point
+// arrives: read as 3 it would let header 3's 3 units in as well.
+domain "header_floor_fraction_sales" {
+  template = "header_floor_sales"
+
+  values = {
+    min_header = 3.5
+  }
+}
+
+// A negative value, where the sign is the whole of the test. Every header is
+// above -2, so this is the model's 20; read as 2 it would drop header 1's 3.
+domain "header_floor_negative_sales" {
+  template = "header_floor_sales"
+
+  values = {
+    min_header = -2
+  }
+}
+
+// A true/false value over the bool dimension derived_predicate_widget_sales
+// already filters on. That domain gets 11 from the bare dimension, which is
+// what makes this pair the value's test rather than the dimension's.
+domain_template "widget_flag_sales" {
+  parameter "is_widget" {
+    type = "bool"
+  }
+
+  entity "cross_entity_sales" {
+    include = ["unit_quantity"]
+  }
+
+  entity "dim_product" {
+    include = []
+  }
+
+  filter "flag_only" {
+    expr = "cross_entity_sales.is_widget = ${is_widget}"
+  }
+}
+
+domain "widget_flag_true_sales" {
+  template = "widget_flag_sales"
+
+  values = {
+    is_widget = true
+  }
+}
+
+domain "widget_flag_false_sales" {
+  template = "widget_flag_sales"
+
+  values = {
+    is_widget = false
+  }
+}
+
+// A text value with an apostrophe in it, through the LIKE template the two
+// plain words use. Nothing in the retail data is named O'Reilly anything, and
+// that is the point: an apostrophe is a quoting test, not a matching one.
+domain "quoted_family_sales" {
+  template = "product_family_sales"
+
+  values = {
+    family = "O'Reilly%"
+  }
+}
+
+// The same kind of value on the other side of a comparison, where it has to be
+// one string rather than merely legal SQL. Every product's name differs from
+// it, so this domain is the whole model, and the pair with the plain-word
+// instance below is what says so: one filter keeps everything, the other does
+// not, and both ran.
+domain_template "product_name_except_sales" {
+  parameter "name" {
+    type = "text"
+  }
+
+  entity "sales_detail" {
+    include = ["sales_detail_key", "product_key", "unit_quantity"]
+  }
+
+  entity "dim_product" {
+    include = []
+  }
+
+  filter "every_other_product" {
+    expr = "dim_product.product_name <> ${name}"
+  }
+}
+
+domain "quoted_except_sales" {
+  template = "product_name_except_sales"
+
+  values = {
+    name = "O'Reilly's Widget"
+  }
+}
+
+domain "widget_a_except_sales" {
+  template = "product_name_except_sales"
+
+  values = {
+    name = "Widget A"
+  }
+}

@@ -1,0 +1,47 @@
+---
+source: src/metadata/ossie/import.rs
+expression: "success.files[0].content"
+---
+entity "orders" {
+  schema_name = "public"
+  table_name = "orders"
+  primary_key = [
+    "order_id"
+  ]
+  description = "Order transactions"
+  synonyms = [
+    "purchases"
+  ]
+
+  dimension "order_id" {
+    type = "integer"
+    expr = "order_id"
+  }
+
+  dimension "order_date" {
+    type = "date"
+    expr = "order_date"
+  }
+
+  dimension "customer_id" {
+    type = "integer"
+    expr = "customer_id"
+  }
+
+  dimension "amount" {
+    type = "text"
+    expr = "amount"
+  }
+
+  measure "total_revenue" {
+    type = "decimal"
+    aggregation_type = "sum"
+    description = "Total revenue"
+    expr = "amount"
+  }
+
+  relationship "orders_to_customers" {
+    type = "many_to_one"
+    expr = "orders.customer_id = customers.id"
+  }
+}

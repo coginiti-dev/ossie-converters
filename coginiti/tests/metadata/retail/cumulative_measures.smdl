@@ -1,0 +1,597 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+entity "cumulative_sales_header" {
+  table_name = "fact_sales_header"
+  time_dimension = "transaction_date"
+
+  dimension "transaction_date" {
+    type = "date"
+    expr = "CAST(transaction_datetime AS DATE)"
+  }
+
+  dimension "transaction_datetime" {
+    type = "datetime"
+    expr = "transaction_datetime"
+  }
+
+  dimension "persona_key" {
+    type = "text"
+    expr = "persona_key"
+  }
+
+  measure "revenue" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "order_total"
+  }
+
+  measure "revenue_1d" {
+    type = "integer"
+    expr = "revenue"
+    window = "1 day"
+  }
+
+  measure "revenue_mtd" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "month"
+  }
+
+  measure "revenue_ytd" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "year"
+  }
+
+  measure "revenue_all_time" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "all"
+  }
+
+  measure "revenue_1d_by_timestamp" {
+    type = "integer"
+    expr = "revenue"
+    window = "1 day"
+    time_dimension = "transaction_datetime"
+  }
+
+  measure "fractional_revenue" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "order_total * 1.5"
+  }
+
+  measure "fractional_revenue_all_time" {
+    type = "integer"
+    expr = "fractional_revenue"
+    grain_to_date = "all"
+  }
+}
+
+entity "cumulative_null_test" {
+  table_name = "fact_cumulative_null_test"
+  primary_key = ["id"]
+  time_dimension = "event_date"
+
+  dimension "id" {
+    type = "integer"
+    expr = "id"
+  }
+
+  dimension "event_date" {
+    type = "date"
+    expr = "event_date"
+  }
+
+  measure "amount" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "amount"
+  }
+
+  measure "amount_all_time" {
+    type = "integer"
+    expr = "amount"
+    grain_to_date = "all"
+  }
+
+  measure "amount_mtd" {
+    type = "integer"
+    expr = "amount"
+    grain_to_date = "month"
+  }
+
+  measure "amount_1d" {
+    type = "integer"
+    expr = "amount"
+    window = "1 day"
+  }
+}
+
+# The eight-row example from the cumulative-measure plan, section 12.1. It
+# carries two months, a second clock on ship_date, a filtered base, a COUNT
+# base and a derived measure, so one query can mix every measure kind.
+entity "cumulative_orders" {
+  table_name = "fact_cumulative_orders"
+  primary_key = ["order_id"]
+  time_dimension = "order_date"
+
+  dimension "order_id" {
+    type = "integer"
+    expr = "order_id"
+  }
+
+  dimension "order_date" {
+    type = "date"
+    expr = "order_date"
+  }
+
+  dimension "ship_date" {
+    type = "date"
+    expr = "ship_date"
+  }
+
+  dimension "region" {
+    type = "text"
+    expr = "region"
+  }
+
+  dimension "status" {
+    type = "text"
+    expr = "status"
+  }
+
+  # West, or null for East: a null group key on this relation, since a GROUP BY
+  # under fanout protection reads one relation's columns.
+  dimension "west_region" {
+    type = "text"
+    expr = "CASE WHEN region = 'West' THEN region END"
+  }
+
+  measure "revenue" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "amount"
+  }
+
+  measure "cost" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "cost_amount"
+  }
+
+  measure "order_count" {
+    type = "integer"
+    aggregation_type = "count"
+    expr = "order_id"
+  }
+
+  measure "completed_revenue" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "amount"
+    filter = "status = 'completed'"
+  }
+
+  # Derived, so a query can select it beside a cumulative measure.
+  measure "margin" {
+    type = "integer"
+    expr = "revenue - cost"
+  }
+
+  measure "revenue_3d" {
+    type = "integer"
+    expr = "revenue"
+    window = "3 days"
+  }
+
+  measure "revenue_3d_by_ship" {
+    type = "integer"
+    expr = "revenue"
+    window = "3 days"
+    time_dimension = "ship_date"
+  }
+
+  measure "order_count_3d" {
+    type = "integer"
+    expr = "order_count"
+    window = "3 days"
+  }
+
+  measure "completed_revenue_3d" {
+    type = "integer"
+    expr = "completed_revenue"
+    window = "3 days"
+  }
+
+  measure "revenue_mtd" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "month"
+  }
+
+  measure "revenue_ytd" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "year"
+  }
+
+  measure "revenue_all_time" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "all"
+  }
+
+  relationship "region_zone" {
+    type = "many_to_one"
+    expr = "cumulative_orders.region = cumulative_regions.region"
+  }
+}
+
+# The zone of an order's region, so a query can group by the columns of two
+# tables. East has no row, so its orders read a null zone.
+entity "cumulative_regions" {
+  table_name = "dim_cumulative_regions"
+  primary_key = ["region"]
+
+  dimension "region" {
+    type = "text"
+    expr = "region"
+  }
+
+  dimension "zone" {
+    type = "text"
+    expr = "zone"
+  }
+}
+
+# The lines of each order: 2, 1, 3, 2, 1, 2, 3 and 1 for orders 1 to 8. A join
+# to them repeats each order once per line, so an order measure read through it
+# needs fanout protection.
+entity "cumulative_order_lines" {
+  table_name = "fact_cumulative_order_lines"
+  primary_key = ["line_id"]
+
+  dimension "line_id" {
+    type = "integer"
+    expr = "line_id"
+  }
+
+  dimension "order_id" {
+    type = "integer"
+    expr = "order_id"
+  }
+
+  measure "line_count" {
+    type = "integer"
+    aggregation_type = "count"
+    expr = "line_id"
+  }
+
+  relationship "line_order" {
+    type = "many_to_one"
+    expr = "cumulative_order_lines.order_id = cumulative_orders.order_id"
+  }
+}
+
+# Two clocks over rows that share an order or a ship date, so a window on one
+# date reads several rows of the other's partition, and rows without one of
+# the dates.
+entity "cumulative_shipments" {
+  table_name = "fact_cumulative_shipments"
+  primary_key = ["shipment_id"]
+  time_dimension = "order_date"
+
+  dimension "shipment_id" {
+    type = "integer"
+    expr = "shipment_id"
+  }
+
+  dimension "order_date" {
+    type = "date"
+    expr = "order_date"
+  }
+
+  dimension "ship_date" {
+    type = "date"
+    expr = "ship_date"
+  }
+
+  measure "revenue" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "amount"
+  }
+
+  measure "revenue_3d" {
+    type = "integer"
+    expr = "revenue"
+    window = "3 days"
+  }
+
+  measure "revenue_3d_by_ship" {
+    type = "integer"
+    expr = "revenue"
+    window = "3 days"
+    time_dimension = "ship_date"
+  }
+}
+
+# Calendar edges: a week running from 2025 into 2026, a quarter end, and the
+# month-end pair a one-month interval has to clip to. Every grain and both
+# interval units are declared here, plus the null, zero-count and output-type
+# cases.
+entity "cumulative_calendar" {
+  table_name = "fact_cumulative_calendar"
+  primary_key = ["event_id"]
+  time_dimension = "event_date"
+
+  dimension "event_id" {
+    type = "integer"
+    expr = "event_id"
+  }
+
+  dimension "event_date" {
+    type = "date"
+    expr = "event_date"
+  }
+
+  dimension "region" {
+    type = "text"
+    expr = "region"
+  }
+
+  dimension "status" {
+    type = "text"
+    expr = "status"
+  }
+
+  measure "revenue" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "amount"
+  }
+
+  # Null on every row but the last, so a frame can hold only nulls.
+  measure "bonus" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "bonus_amount"
+  }
+
+  # Matches nothing before 2026-03-31, where COUNT returns zero rather than null.
+  measure "closed_count" {
+    type = "integer"
+    aggregation_type = "count"
+    expr = "event_id"
+    filter = "status = 'closed'"
+  }
+
+  # A hidden base stays queryable through its cumulative measure only.
+  measure "hidden_revenue" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "amount"
+    hidden = true
+  }
+
+  measure "revenue_dtd" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "day"
+  }
+
+  measure "revenue_wtd" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "week"
+  }
+
+  measure "revenue_mtd" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "month"
+  }
+
+  measure "revenue_qtd" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "quarter"
+  }
+
+  measure "revenue_ytd" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "year"
+  }
+
+  measure "revenue_all_time" {
+    type = "integer"
+    expr = "revenue"
+    grain_to_date = "all"
+  }
+
+  measure "revenue_1m" {
+    type = "integer"
+    expr = "revenue"
+    window = "1 month"
+  }
+
+  # Starts its 2026-02-28 frame on 2025-12-28, so 2025-12-29 tells interval
+  # arithmetic from a mapping of month end to month end.
+  measure "revenue_2m" {
+    type = "integer"
+    expr = "revenue"
+    window = "2 months"
+  }
+
+  # Three months: the 2026-03-31 and 2026-04-01 frames start inside the
+  # fixture, on 2025-12-31 and 2026-01-01.
+  measure "revenue_1q" {
+    type = "integer"
+    expr = "revenue"
+    window = "1 quarter"
+  }
+
+  measure "revenue_2w" {
+    type = "integer"
+    expr = "revenue"
+    window = "2 weeks"
+  }
+
+  measure "revenue_100d" {
+    type = "integer"
+    expr = "revenue"
+    window = "100 days"
+  }
+
+  measure "bonus_all_time" {
+    type = "integer"
+    expr = "bonus"
+    grain_to_date = "all"
+  }
+
+  measure "closed_count_all_time" {
+    type = "integer"
+    expr = "closed_count"
+    grain_to_date = "all"
+  }
+
+  measure "hidden_revenue_mtd" {
+    type = "integer"
+    expr = "hidden_revenue"
+    grain_to_date = "month"
+  }
+
+  measure "revenue_mtd_decimal" {
+    type = "decimal"
+    expr = "revenue"
+    grain_to_date = "month"
+  }
+
+  measure "revenue_mtd_float" {
+    type = "float"
+    expr = "revenue"
+    grain_to_date = "month"
+  }
+
+  measure "revenue_mtd_number" {
+    type = "number"
+    expr = "revenue"
+    grain_to_date = "month"
+  }
+}
+
+# Subday rows around one rolling boundary, and a date dimension over the same
+# timestamp so the daily counts 2, 3, 1 can be accumulated on a day clock.
+entity "cumulative_events" {
+  table_name = "fact_cumulative_events"
+  primary_key = ["event_id"]
+  time_dimension = "event_ts"
+
+  dimension "event_id" {
+    type = "integer"
+    expr = "event_id"
+  }
+
+  dimension "event_ts" {
+    type = "datetime"
+    expr = "event_ts"
+  }
+
+  dimension "event_day" {
+    type = "date"
+    expr = "CAST(event_ts AS DATE)"
+  }
+
+  measure "amount" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "amount"
+  }
+
+  measure "event_count" {
+    type = "integer"
+    aggregation_type = "count"
+    expr = "event_id"
+  }
+
+  measure "amount_1d" {
+    type = "integer"
+    expr = "amount"
+    window = "1 day"
+  }
+
+  # A month window on a datetime key.
+  measure "amount_1m" {
+    type = "integer"
+    expr = "amount"
+    window = "1 month"
+  }
+
+  measure "amount_dtd" {
+    type = "integer"
+    expr = "amount"
+    grain_to_date = "day"
+  }
+
+  measure "event_count_all_time" {
+    type = "integer"
+    expr = "event_count"
+    grain_to_date = "all"
+    time_dimension = "event_day"
+  }
+
+  measure "amount_all_time_by_day" {
+    type = "integer"
+    expr = "amount"
+    grain_to_date = "all"
+    time_dimension = "event_day"
+  }
+}
+
+# Two years around a leap day, so a one-year window drops the oldest row.
+# Amounts are powers of two, so each total names the rows of its frame.
+entity "cumulative_years" {
+  table_name = "fact_cumulative_years"
+  primary_key = ["event_id"]
+  time_dimension = "event_date"
+
+  dimension "event_id" {
+    type = "integer"
+    expr = "event_id"
+  }
+
+  dimension "event_date" {
+    type = "date"
+    expr = "event_date"
+  }
+
+  measure "amount" {
+    type = "integer"
+    aggregation_type = "sum"
+    expr = "amount"
+  }
+
+  measure "amount_1y" {
+    type = "integer"
+    expr = "amount"
+    window = "1 year"
+  }
+}

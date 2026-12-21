@@ -1,0 +1,74 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+// Reproduction fixture: date literal forms in model
+// expressions outside a domain.
+//
+// The card reports the failures in a domain filter (domains.smdl,
+// date_typed_sales and its siblings), but the converter that fails,
+// sql_ast_to_expr in src/sql/expr_parser.rs, binds every model expression at
+// query time. This entity writes the same cut-off, 2024-01-16, into dimensions
+// and a measure filter, so the fix cannot land on the domain path alone.
+//
+// It reads fact_sales_header as it is and adds no column to it. Headers 3, 4
+// and 5 fall on or after the cut-off.
+
+entity "header_date_literals" {
+  table_name  = "fact_sales_header"
+  primary_key = ["sales_header_key"]
+  label       = "Sales headers with date cut-offs"
+
+  dimension "sales_header_key" {
+    type = "integer"
+    expr = "sales_header_key"
+  }
+
+  // Declared so the expressions below may read the column.
+  dimension "transaction_datetime" {
+    type   = "datetime"
+    expr   = "transaction_datetime"
+    hidden = true
+  }
+
+  // The form that already works, as a boundary.
+  dimension "since_cast" {
+    type = "bool"
+    expr = "CAST(transaction_datetime AS DATE) >= CAST('2024-01-16' AS DATE)"
+  }
+
+  dimension "since_typed_date" {
+    type = "bool"
+    expr = "CAST(transaction_datetime AS DATE) >= DATE '2024-01-16'"
+  }
+
+  dimension "since_typed_timestamp" {
+    type = "bool"
+    expr = "transaction_datetime >= TIMESTAMP '2024-01-16 00:00:00'"
+  }
+
+  dimension "since_make_date" {
+    type = "bool"
+    expr = "CAST(transaction_datetime AS DATE) >= MAKE_DATE(2024, 1, 16)"
+  }
+
+  measure "headers_since_typed_date" {
+    type             = "integer"
+    aggregation_type = "count"
+    expr             = "sales_header_key"
+    filter           = "CAST(transaction_datetime AS DATE) >= DATE '2024-01-16'"
+  }
+}

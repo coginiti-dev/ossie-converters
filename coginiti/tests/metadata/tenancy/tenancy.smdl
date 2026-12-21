@@ -1,0 +1,467 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A deliberately small tenanted model: enough to exercise every rule of
+# row-filter tenancy, small enough that expected rows stay readable.
+#
+# Table-backed:
+#   orders           tenant-owned on tenant_id, declared integer, hidden
+#   customers        tenant-owned on account_id, declared text, hidden, via override
+#   billing_contact  role-playing: a second entity over the `customers` table, so
+#                    entity name and table name differ; same override field
+#   open_orders      tenant-owned on tenant_id, declared *not* hidden — an author
+#                    may expose the field, and the filter applies either way
+#   dim_calendar     shared reference data, never filtered; `orders` joins to it,
+#                    which is the shape that breaks if everything is filtered
+#
+# Query-backed, carrying the same classifications, because a query-backed entity
+# is filtered on what it *declares* rather than on anything the layer knows
+# about the query's output:
+#   order_lines        tenant-owned on tenant_id
+#   calendar_days      shared
+#   misdeclared_orders declares tenant_id and does not project it — deliberately
+#                      unscannable, and the only entity here that is
+
+tenancy {
+  row_filter {
+    field = "tenant_id"
+
+    shared_entities = ["dim_calendar", "calendar_days"]
+
+    entity "customers" {
+      field = "account_id"
+    }
+
+    entity "billing_contact" {
+      field = "account_id"
+    }
+  }
+}
+
+entity "orders" {
+  table_name = "orders"
+
+  dimension "tenant_id" {
+    type   = "integer"
+    expr   = "tenant_id"
+    hidden = true
+  }
+
+  dimension "order_id" {
+    type = "integer"
+    expr = "order_id"
+  }
+
+  dimension "customer_ref" {
+    type = "text"
+    expr = "customer_ref"
+  }
+
+  measure "amount" {
+    type             = "number"
+    expr             = "amount"
+    aggregation_type = "sum"
+  }
+
+  measure "order_count" {
+    type             = "integer"
+    expr             = "order_id"
+    aggregation_type = "count"
+  }
+
+  // A cross-entity dimension, so a query that reads it joins to `customers`.
+  // Both sides are tenant-owned and filtered — orders on an integer key,
+  // customers on a text key — which is the point of the join test.
+  dimension "customer_name" {
+    type = "text"
+    expr = "customers.customer_name"
+  }
+
+  // A second cross-entity dimension, this time onto a role-playing entity:
+  // `billing_contact` is a different entity over the same physical `customers`
+  // table, so its name and its table_name differ. A tenant predicate on that
+  // target must survive being carried under the join alias.
+  dimension "billing_name" {
+    type = "text"
+    expr = "billing_contact.customer_name"
+  }
+
+  dimension "day_key" {
+    type = "integer"
+    expr = "day_key"
+  }
+
+  // A cross-entity dimension onto *shared* reference data. Reading it joins
+  // `orders` to `dim_calendar`, which receives no tenant predicate — the join
+  // target has no ownership column at all, so filtering it would match nothing
+  // and the join would come back empty.
+  dimension "day_name" {
+    type = "text"
+    expr = "dim_calendar.day_name"
+  }
+
+  relationship "calendar" {
+    type = "many-to-one"
+    expr = "orders.day_key = dim_calendar.day_key"
+  }
+
+  relationship "customer" {
+    type = "many-to-one"
+    expr = "orders.customer_ref = customers.customer_ref"
+  }
+
+  relationship "billing" {
+    type = "many-to-one"
+    expr = "orders.customer_ref = billing_contact.customer_ref"
+  }
+}
+
+// A query-backed entity, tenant-owned. The layer never learns what this query
+// actually projects — the schema comes from the dimensions declared below — so
+// the tenant filter lands on the declared `tenant_id` exactly as it would on a
+// table. Declaring a column the query does not project fails schema resolution
+// on the first scan, naming the field; it can never come back unfiltered.
+entity "order_lines" {
+  query = <<-EOF
+      SELECT
+        tenant_id,
+        order_id,
+        customer_ref,
+        amount
+      FROM orders
+  EOF
+
+  dimension "tenant_id" {
+    type   = "integer"
+    expr   = "tenant_id"
+    hidden = true
+  }
+
+  dimension "order_id" {
+    type = "integer"
+    expr = "order_id"
+  }
+
+  dimension "customer_ref" {
+    type = "text"
+    expr = "customer_ref"
+  }
+
+  measure "amount" {
+    type             = "number"
+    expr             = "amount"
+    aggregation_type = "sum"
+  }
+
+  measure "order_count" {
+    type             = "integer"
+    expr             = "order_id"
+    aggregation_type = "count"
+  }
+}
+
+// The tenant field is normally hidden, but an author may choose to expose it.
+// Exposing it is safe rather than a leak: the filter applies either way, so a
+// user only ever sees their own tenant's value in it. Dimensions only, so
+// `SELECT *` needs no aggregation.
+entity "open_orders" {
+  table_name = "orders"
+
+  dimension "tenant_id" {
+    type = "integer"
+    expr = "tenant_id"
+  }
+
+  dimension "order_id" {
+    type = "integer"
+    expr = "order_id"
+  }
+
+  dimension "customer_ref" {
+    type = "text"
+    expr = "customer_ref"
+  }
+}
+
+// Deliberately broken, and the only entity here that is. It declares the tenant
+// field, so the policy gate accepts it at load — the gate can only read
+// declarations. Its query does not project that field, so the predicate the
+// compiler emits names a column the derived table does not have and the scan
+// fails. Nothing else may read this entity; it exists to prove that a
+// declaration the query does not honour fails loudly rather than unfiltered.
+entity "misdeclared_orders" {
+  query = <<-EOF
+      SELECT
+        order_id,
+        amount
+      FROM orders
+  EOF
+
+  dimension "tenant_id" {
+    type   = "integer"
+    expr   = "tenant_id"
+    hidden = true
+  }
+
+  dimension "order_id" {
+    type = "integer"
+    expr = "order_id"
+  }
+
+  measure "amount" {
+    type             = "number"
+    expr             = "amount"
+    aggregation_type = "sum"
+  }
+}
+
+// A query-backed entity holding reference data common to every tenant. It
+// declares no ownership column at all, and the policy exempts it by name — the
+// only way an entity is allowed to go unfiltered.
+entity "calendar_days" {
+  query = <<-EOF
+      SELECT
+        day_key,
+        day_name
+      FROM dim_calendar
+  EOF
+
+  dimension "day_key" {
+    type = "integer"
+    expr = "day_key"
+  }
+
+  dimension "day_name" {
+    type = "text"
+    expr = "day_name"
+  }
+}
+
+entity "customers" {
+  table_name = "customers"
+
+  dimension "account_id" {
+    type   = "text"
+    expr   = "account_id"
+    hidden = true
+  }
+
+  dimension "customer_ref" {
+    type = "text"
+    expr = "customer_ref"
+  }
+
+  dimension "customer_name" {
+    type = "text"
+    expr = "customer_name"
+  }
+
+  dimension "credit_limit" {
+    type = "integer"
+    expr = "credit_limit"
+  }
+}
+
+entity "dim_calendar" {
+  table_name = "dim_calendar"
+
+  dimension "day_key" {
+    type = "integer"
+    expr = "day_key"
+  }
+
+  dimension "day_name" {
+    type = "text"
+    expr = "day_name"
+  }
+}
+
+// Role-playing: a second entity over the `customers` table, so entity name and
+// physical table name differ. Tenant-owned on the same override field.
+entity "billing_contact" {
+  table_name = "customers"
+
+  dimension "account_id" {
+    type   = "text"
+    expr   = "account_id"
+    hidden = true
+  }
+
+  dimension "customer_ref" {
+    type = "text"
+    expr = "customer_ref"
+  }
+
+  dimension "customer_name" {
+    type = "text"
+    expr = "customer_name"
+  }
+}
+
+// Repro: a domain whose predicate targets `customers`, a related tenant-owned
+// entity. The domain path joins it; a projected cross-entity dimension then
+// reuses that same alias.
+domain "named_sales" {
+  entity "orders" {
+    include = ["order_id", "customer_name", "amount"]
+  }
+
+  entity "customers" {
+    include = []
+  }
+
+  filter "named_only" {
+    expr = "customers.customer_name IS NOT NULL"
+  }
+}
+
+// A domain whose predicate discriminates on `customers` while exposing no
+// field of it. Nothing in a query against this domain names a cross-entity
+// dimension, so a leak here can only come from the domain path's own join.
+domain "ada_only" {
+  entity "orders" {
+    include = ["order_id", "amount", "order_count"]
+  }
+
+  entity "customers" {
+    include = []
+  }
+
+  filter "customer_is_ada" {
+    expr = "customers.customer_name = 'Ada'"
+  }
+}
+
+// A NULL-tolerant mandatory predicate. Grace has no credit limit, so acme's
+// order 3 qualifies. Order 7 has no customer at all and must not: an outer
+// join would hand it a NULL credit_limit, which satisfies IS NULL, and the
+// domain would fail open. The INNER join of the domain path is what stops it.
+domain "no_credit_limit" {
+  entity "orders" {
+    include = ["order_id", "amount", "order_count"]
+  }
+
+  entity "customers" {
+    include = []
+  }
+
+  filter "unlimited" {
+    expr = "customers.credit_limit IS NULL"
+  }
+}
+
+// Probe: both entities exposed, so a query can join them itself while the
+// domain predicate is also joining `customers` inside the `orders` scan.
+domain "ada_open" {
+  entity "orders" {
+    include = ["order_id", "amount", "order_count"]
+  }
+
+  entity "customers" {
+    include = ["customer_ref", "customer_name"]
+  }
+
+  filter "customer_is_ada" {
+    expr = "customers.customer_name = 'Ada'"
+  }
+}
+
+// Matrix domain for the systematic shape tests in domains.slt, built for
+// legible combination rather than adversarial repro. The filter targets
+// `customers`, so it constrains both directions: the direct `customers` scan
+// locally, and the `orders` scan through the domain path join. Both entities
+// expose their join keys so explicit joins, CTEs, and subqueries can be
+// written against the domain surface.
+domain "high_credit" {
+  entity "orders" {
+    include = ["order_id", "customer_ref", "customer_name", "amount", "order_count"]
+  }
+
+  entity "customers" {
+    include = ["customer_ref", "customer_name", "credit_limit"]
+  }
+
+  filter "creditworthy" {
+    expr = "customers.credit_limit >= 300"
+  }
+}
+
+// `high_credit`, with the fact the filter does reach left unfiltered.
+//
+// The exemption is the whole difference from `high_credit`. `orders` is one
+// many_to_one hop from `customers`, so this is an entity the filter could have
+// bounded and was told not to. What must still bound it is the tenant: the
+// exempted scan carries no credit floor and no domain path join, so the tenant
+// filter is all that stands between acme's C1 and globex's C1.
+domain "high_credit_all_orders" {
+  entity "orders" {
+    include = ["order_id", "customer_ref", "customer_name", "amount", "order_count"]
+  }
+
+  entity "customers" {
+    include = ["customer_ref", "customer_name", "credit_limit"]
+  }
+
+  filter "creditworthy" {
+    expr       = "customers.credit_limit >= 300"
+    unfiltered = ["orders"]
+  }
+}
+
+// `high_credit_all_orders` plus a filter that does cover `orders`. That filter
+// joins `customers` into the orders scan, and the borrowed name must still
+// carry the credit floor.
+domain "named_high_credit_all_orders" {
+  entity "orders" {
+    include = ["order_id", "customer_ref", "customer_name", "amount", "order_count"]
+  }
+
+  entity "customers" {
+    include = ["customer_ref", "customer_name", "credit_limit"]
+  }
+
+  filter "known_customer" {
+    expr = "customers.customer_name IS NOT NULL"
+  }
+
+  filter "creditworthy" {
+    expr       = "customers.credit_limit >= 300"
+    unfiltered = ["orders"]
+  }
+}
+
+// The same, exempting the filter's own target instead of the fact.
+//
+// Distance zero: `customers` is what `creditworthy` discriminates on, and it is
+// told to leave itself alone. `orders` stays covered through the path join, so
+// the fact answers what `high_credit` answers. `customers` is also the entity
+// whose tenant key is the per-entity text override `account_id` rather than the
+// policy's integer default, so the two domains cover both mechanisms.
+domain "high_credit_all_customers" {
+  entity "orders" {
+    include = ["order_id", "customer_ref", "customer_name", "amount", "order_count"]
+  }
+
+  entity "customers" {
+    include = ["customer_ref", "customer_name", "credit_limit"]
+  }
+
+  filter "creditworthy" {
+    expr       = "customers.credit_limit >= 300"
+    unfiltered = ["customers"]
+  }
+}
